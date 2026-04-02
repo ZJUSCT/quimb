@@ -2112,9 +2112,10 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
 
         i, j = sorted((i, j))
         if i + 1 != j:
-            mps.swap_site_to_(j, i, info=info)
+            set_default_compress_mode(compress_opts, self.cyclic)
+            mps.swap_site_to_(j, i, info=info, **compress_opts)
             # first site is now at j + 1, move back up
-            mps.swap_site_to_(i + 1, j, info=info)
+            mps.swap_site_to_(i + 1, j, info=info, **compress_opts)
             return mps
 
         mps.canonicalize_((i, j), info=info)
@@ -2122,19 +2123,41 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
         # get site tensors and indices
         ix_i, ix_j = map(mps.site_ind, (i, j))
         Ti, Tj = mps[i], mps[j]
-        _, unshared = Ti.filter_bonds(Tj)
+        (bond_ix,) = Ti.bonds(Tj)
 
         # split the contracted tensor, swapping the site indices
         Tij = Ti @ Tj
-        lix = [i for i in unshared if i != ix_i] + [ix_j]
+        lix = [ix for ix in Ti.inds if ix != bond_ix and ix != ix_i] + [ix_j]
+        rix = [ix_i] + [ix for ix in Tj.inds if ix != bond_ix and ix != ix_j]
         set_default_compress_mode(compress_opts, self.cyclic)
-        sTi, sTj = Tij.split(lix, get="tensors", **compress_opts)
+        sTi, sTj = Tij.split(
+            lix, right_inds=rix, get="arrays", **compress_opts
+        )
 
-        # reindex and transpose the tensors to directly update original tensors
-        sTi.reindex_({ix_j: ix_i}).transpose_like_(Ti)
-        Ti.modify(data=sTi.data)
-        sTj.reindex_({ix_i: ix_j}).transpose_like_(Tj)
-        Tj.modify(data=sTj.data)
+        # restore the original tensor index order without creating wrappers
+        bond_pos = object()
+        left_split_inds = (*lix, bond_pos)
+        right_split_inds = (bond_pos, *rix)
+        ti_inds = tuple(
+            bond_pos if ix == bond_ix else ix_j if ix == ix_i else ix
+            for ix in Ti.inds
+        )
+        tj_inds = tuple(
+            bond_pos if ix == bond_ix else ix_i if ix == ix_j else ix
+            for ix in Tj.inds
+        )
+        sTi = do(
+            "transpose",
+            sTi,
+            tuple(left_split_inds.index(ix) for ix in ti_inds),
+        )
+        sTj = do(
+            "transpose",
+            sTj,
+            tuple(right_split_inds.index(ix) for ix in tj_inds),
+        )
+        Ti.modify(data=sTi)
+        Tj.modify(data=sTj)
 
         absorb = compress_opts.get("absorb", None)
         if absorb == "left":
@@ -2195,10 +2218,10 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
             compress_opts.setdefault("absorb", "left")
             js = range(i - 1, f - 1, -1)
 
+        set_default_compress_mode(compress_opts, self.cyclic)
+        swap_adjacent = mps.swap_sites_with_compress_
         for j in js:
-            mps.swap_sites_with_compress(
-                j, j + 1, info=info, inplace=True, **compress_opts
-            )
+            swap_adjacent(j, j + 1, info=info, **compress_opts)
 
         return mps
 
@@ -2259,11 +2282,10 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
 
         need_to_swap = i + 1 != j
 
+        set_default_compress_mode(compress_opts, self.cyclic)
         # move j site adjacent to i site
         if need_to_swap:
-            mps.swap_site_to(
-                j, i + 1, info=info, inplace=True, **compress_opts
-            )
+            mps.swap_site_to_(j, i + 1, info=info, **compress_opts)
 
         # make sure sites are orthog center
         mps.canonicalize_((i, i + 1), info=info)
@@ -2278,9 +2300,7 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
 
         if need_to_swap and swap_back:
             # move j site back to original position
-            mps.swap_site_to(
-                i + 1, j, info=info, inplace=True, **compress_opts
-            )
+            mps.swap_site_to_(i + 1, j, info=info, **compress_opts)
 
         return mps
 

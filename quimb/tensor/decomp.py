@@ -1008,11 +1008,16 @@ def svd_truncated_numpy(
             info=info,
         )
 
-    absorb = _ABSORB_MAP[absorb]
-    cutoff_mode = _CUTOFF_MODE_MAP[cutoff_mode]
+    if not isinstance(absorb, int):
+        absorb = _ABSORB_MAP[absorb]
+    if not isinstance(cutoff_mode, int):
+        cutoff_mode = _CUTOFF_MODE_MAP[cutoff_mode]
 
-    info = parse_info_extras(info, ("error",))
-    calc_error = "error" in info
+    if info is None:
+        calc_error = False
+    else:
+        info = parse_info_extras(info, ("error",))
+        calc_error = "error" in info
 
     try:
         U, s, VH, error = svd_truncated_numba(

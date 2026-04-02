@@ -548,14 +548,26 @@ def tensor_split(
     check_opt("get", get, _VALID_SPLIT_GET)
 
     if left_inds is None:
-        left_inds = oset(T.inds) - oset(right_inds)
+        if isinstance(right_inds, str):
+            right_inds = (right_inds,)
+        else:
+            right_inds = tuple(right_inds)
+        right_inds_set = set(right_inds)
+        left_inds = tuple(ix for ix in T.inds if ix not in right_inds_set)
     else:
-        left_inds = tags_to_oset(left_inds)
+        if isinstance(left_inds, str):
+            left_inds = (left_inds,)
+        else:
+            left_inds = tuple(left_inds)
 
     if right_inds is None:
-        right_inds = oset(T.inds) - oset(left_inds)
+        left_inds_set = set(left_inds)
+        right_inds = tuple(ix for ix in T.inds if ix not in left_inds_set)
     else:
-        right_inds = tags_to_oset(right_inds)
+        if isinstance(right_inds, str):
+            right_inds = (right_inds,)
+        else:
+            right_inds = tuple(right_inds)
 
     nleft = len(left_inds)
     nright = len(right_inds)
