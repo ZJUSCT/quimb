@@ -4971,18 +4971,24 @@ class CircuitPermMPS(CircuitMPS):
         super().__init__(N, psi0=psi0, gate_opts=gate_opts, **circuit_opts)
         # keep track of the current qubit ordering
         self.qubits = list(range(self.N))
+        self.qubit_pos = {q: q for q in self.qubits}
 
     def _apply_gate(self, gate, tags=None, **gate_opts):
         # first translate gate qubits to their current 'physical' location
         qubits = gate.qubits
-        phys_sites = [self.qubits.index(q) for q in qubits]
-        gate = gate.copy_with(qubits=phys_sites)
+        phys_sites = [self.qubit_pos[q] for q in qubits]
+        gate = gate.copy()
+        gate.qubits = phys_sites
 
         # if the gate is non-local, account for swap (without swap back)
         if len(phys_sites) == 2:
-            i, j = sorted(phys_sites)
+            i, j = phys_sites
+            if i > j:
+                i, j = j, i
             q = self.qubits.pop(j)
             self.qubits.insert(i + 1, q)
+            for pos in range(i + 1, j + 1):
+                self.qubit_pos[self.qubits[pos]] = pos
             gate_opts["swap_back"] = False
 
         super()._apply_gate(gate, tags=tags, **gate_opts)
@@ -4992,7 +4998,7 @@ class CircuitPermMPS(CircuitMPS):
         if qubits is None:
             return tuple(self.qubits)
         else:
-            return tuple(sorted(qubits, key=self.qubits.index))
+            return tuple(sorted(qubits, key=self.qubit_pos.__getitem__))
 
     def get_psi_unordered(self):
         """Return the MPS representing the state but without reordering the

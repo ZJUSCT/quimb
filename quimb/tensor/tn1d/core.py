@@ -6,6 +6,7 @@ import operator
 from math import log, log2
 from numbers import Integral
 
+import numpy as np
 import scipy.sparse.linalg as spla
 from autoray import (
     conj,
@@ -28,7 +29,16 @@ from ...utils import (
     partition_all,
     print_multi_line,
 )
+from .._cxx import (
+    adjacent_gate_split,
+    adjacent_swap_split,
+    axis_map,
+    long_range_gate_split,
+    long_range_gate_split_forward,
+    matrix_svd_split,
+)
 from .. import array_ops as ops
+from ..decomp import _ABSORB_MAP, _CUTOFF_MODE_MAP, array_split
 from ..tensor_core import (
     Tensor,
     bonds,
@@ -2073,6 +2083,9 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
         gate, gate_with_auto_swap
         """
         set_default_compress_mode(compress_opts, self.cyclic)
+        direct = self._gate_split_direct_(G, where, inplace=inplace, **compress_opts)
+        if direct is not False:
+            return direct
         ix_i, ix_j = map(self.site_ind, where)
         # note that 'reduce-split' is unecessary: tensors have ndim<=3
         return self.gate_inds(
@@ -2081,8 +2094,386 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
 
     gate_split_ = functools.partialmethod(gate_split, inplace=True)
 
-    @convert_cur_orthog
-    def swap_sites_with_compress(
+    def _gate_split_direct_(
+        self,
+        G,
+        where,
+        inplace=False,
+        **compress_opts,
+    ):
+        if len(where) != 2 or abs(where[0] - where[1]) != 1:
+            return False
+
+        mps = self if inplace else self.copy()
+        sl, sr = sorted(where)
+        left_site_first = where[0] == sl
+        Tl, Tr = mps[sl], mps[sr]
+        if not isinstance(Tl.data, np.ndarray) or not isinstance(Tr.data, np.ndarray):
+            return False
+
+        try:
+            (bond_ix,) = Tl.bonds(Tr)
+        except ValueError:
+            return False
+
+        ix_l, ix_r = map(mps.site_ind, (sl, sr))
+        left_env_inds = tuple(ix for ix in Tl.inds if ix not in (bond_ix, ix_l))
+        right_env_inds = tuple(ix for ix in Tr.inds if ix not in (bond_ix, ix_r))
+        ti_perm = (*left_env_inds, ix_l, bond_ix)
+        tj_perm = (bond_ix, ix_r, *right_env_inds)
+        ti = Tl.data if Tl.inds == ti_perm else np.transpose(Tl.data, axis_map(Tl.inds, ti_perm))
+        tj = Tr.data if Tr.inds == tj_perm else np.transpose(Tr.data, axis_map(Tr.inds, tj_perm))
+
+        left_env = qu.prod(ti.shape[:-2])
+        right_env = qu.prod(tj.shape[2:])
+        di = ti.shape[-2]
+        bond_dim = ti.shape[-1]
+        dj = tj.shape[1]
+        if tj.shape[0] != bond_dim:
+            return False
+
+        gate_dims = tuple(mps.ind_size(mps.site_ind(site)) for site in where)
+        gate = np.asarray(G)
+        if gate.ndim != 4:
+            gate = gate.reshape(gate_dims * 2)
+
+        absorb = compress_opts.get("absorb", "auto")
+        method = compress_opts.get("method", "auto")
+        cutoff = compress_opts.get("cutoff", 1e-10)
+        cutoff_mode = compress_opts.get("cutoff_mode", "rsum2")
+        max_bond = compress_opts.get("max_bond")
+        renorm = compress_opts.get("renorm", None)
+        used_cxx = False
+
+        bond_pos = object()
+        left_target_inds = tuple(
+            bond_pos if ix == bond_ix else ix for ix in Tl.inds
+        )
+        right_target_inds = tuple(
+            bond_pos if ix == bond_ix else ix for ix in Tr.inds
+        )
+        left_work_inds = (*left_env_inds, ix_l, bond_pos)
+        right_work_inds = (bond_pos, ix_r, *right_env_inds)
+
+        arrays = None
+        if (
+            absorb in _ABSORB_MAP
+            and absorb is not None
+            and method in ("auto", "svd")
+            and cutoff_mode in ("abs", "rel", "sum2", "rsum2", "sum1", "rsum1", 1, 2, 3, 4, 5, 6)
+        ):
+            gate_perm = (
+                (0, 1, 2, 3)
+                if left_site_first
+                else (1, 0, 3, 2)
+            )
+            arrays = adjacent_gate_split(
+                ti,
+                tj,
+                gate,
+                tuple(range(ti.ndim)),
+                tuple(range(tj.ndim)),
+                gate_perm,
+                axis_map(left_work_inds, left_target_inds),
+                axis_map(right_work_inds, right_target_inds),
+                _ABSORB_MAP[absorb],
+                cutoff,
+                _CUTOFF_MODE_MAP[cutoff_mode],
+                -1 if max_bond is None else max_bond,
+                0 if renorm is None else renorm,
+            )
+            used_cxx = arrays is not None
+
+        if arrays is None:
+            pair = ti.reshape(left_env * di, bond_dim) @ tj.reshape(
+                bond_dim, dj * right_env
+            )
+            pair = pair.reshape(left_env, di, dj, right_env)
+            if left_site_first:
+                # gate axes are [out_l, out_r, in_l, in_r]
+                pair = np.tensordot(gate, pair, axes=((2, 3), (1, 2)))
+                pair = np.transpose(pair, (2, 0, 1, 3))
+            else:
+                # gate axes are [out_r, out_l, in_r, in_l]
+                pair = np.tensordot(gate, pair, axes=((2, 3), (2, 1)))
+                pair = np.transpose(pair, (2, 1, 0, 3))
+
+            matrix = pair.reshape(left_env * di, dj * right_env)
+            arrays = array_split(
+                matrix,
+                method=method,
+                absorb=absorb,
+                max_bond=max_bond,
+                cutoff=cutoff,
+                cutoff_mode=cutoff_mode,
+                renorm=renorm,
+            )
+
+        if len(arrays) == 3:
+            left_data, _, right_data = arrays
+        elif len(arrays) == 2:
+            left_data, right_data = arrays
+        else:
+            return False
+
+        if left_data is None or right_data is None:
+            return False
+
+        keep = left_data.shape[-1]
+        if not used_cxx:
+            left_data = left_data.reshape((*ti.shape[:-2], di, keep))
+            right_data = right_data.reshape((keep, dj, *tj.shape[2:]))
+            if left_target_inds != left_work_inds:
+                left_data = np.transpose(
+                    left_data, axis_map(left_work_inds, left_target_inds)
+                )
+            if right_target_inds != right_work_inds:
+                right_data = np.transpose(
+                    right_data, axis_map(right_work_inds, right_target_inds)
+                )
+
+        Tl.modify(data=left_data)
+        Tr.modify(data=right_data)
+        return mps
+
+    def _gate_with_auto_swap_long_range_kernel(
+        self,
+        G,
+        where,
+        info=None,
+        swap_back=True,
+        inplace=False,
+        **compress_opts,
+    ):
+        if not swap_back or self.cyclic:
+            return False
+
+        i0, j0 = where
+        i, j = sorted((i0, j0))
+        if i + 1 >= j:
+            return False
+
+        mps = self if inplace else self.copy()
+        tensors = []
+        metas = []
+        for site in range(i, j + 1):
+            T = mps[site]
+            if not isinstance(T.data, np.ndarray):
+                return False
+
+            ix_site = mps.site_ind(site)
+            bond_left = None
+            bond_right = None
+            for ix in T.inds:
+                if ix == ix_site:
+                    continue
+                if site > 0 and ix in mps[site - 1].inds:
+                    bond_left = ix
+                elif site < mps.L - 1 and ix in mps[site + 1].inds:
+                    bond_right = ix
+
+            work_inds = []
+            if bond_left is not None:
+                work_inds.append(bond_left)
+            else:
+                work_inds.append(None)
+            work_inds.append(ix_site)
+            if bond_right is not None:
+                work_inds.append(bond_right)
+            else:
+                work_inds.append(None)
+
+            source_inds = []
+            if bond_left is not None:
+                source_inds.append(bond_left)
+            source_inds.append(ix_site)
+            if bond_right is not None:
+                source_inds.append(bond_right)
+            data = T.data if tuple(source_inds) == T.inds else np.transpose(
+                T.data, axis_map(T.inds, tuple(source_inds))
+            )
+            if bond_left is None:
+                data = data.reshape((1, *data.shape))
+            if bond_right is None:
+                data = data.reshape((*data.shape, 1))
+
+            tensors.append(data)
+            metas.append((T, bond_left, ix_site, bond_right))
+
+        gate_dims = tuple(mps.ind_size(mps.site_ind(site)) for site in where)
+        gate = np.asarray(G)
+        if gate.ndim != 4:
+            gate = gate.reshape(gate_dims * 2)
+        if i0 > j0:
+            gate = np.transpose(gate, (1, 0, 3, 2))
+            absorb_gate = _ABSORB_MAP["left"]
+        else:
+            absorb_gate = _ABSORB_MAP["right"]
+
+        arrays = long_range_gate_split(
+            tensors,
+            gate,
+            _ABSORB_MAP["left"],
+            absorb_gate,
+            _ABSORB_MAP["right"],
+            compress_opts.get("cutoff", 1e-10),
+            _CUTOFF_MODE_MAP[compress_opts.get("cutoff_mode", "rsum2")],
+            -1 if compress_opts.get("max_bond") is None else compress_opts["max_bond"],
+            0 if compress_opts.get("renorm") is None else compress_opts.get("renorm"),
+        )
+        if arrays is None:
+            return False
+
+        for arr, (T, bond_left, ix_site, bond_right) in zip(arrays, metas):
+            data = np.asarray(arr)
+            if bond_left is None:
+                data = data.reshape(data.shape[1:])
+            if bond_right is None:
+                data = data.reshape(data.shape[:-1])
+            source_inds = []
+            if bond_left is not None:
+                source_inds.append(bond_left)
+            source_inds.append(ix_site)
+            if bond_right is not None:
+                source_inds.append(bond_right)
+            if tuple(source_inds) != T.inds:
+                data = np.transpose(data, axis_map(tuple(source_inds), T.inds))
+            T.modify(data=data)
+
+        if info is not None:
+            info["cur_orthog"] = (j, j)
+        return mps
+
+    def _gate_with_auto_swap_forward_long_range_kernel(
+        self,
+        G,
+        where,
+        info=None,
+        swap_back=True,
+        inplace=False,
+        **compress_opts,
+    ):
+        if swap_back or self.cyclic:
+            return False
+
+        i0, j0 = where
+        i, j = sorted((i0, j0))
+        if i + 1 >= j:
+            return False
+
+        mps = self if inplace else self.copy()
+        tensors = []
+        metas = []
+        for site in range(i, j + 1):
+            T = mps[site]
+            if not isinstance(T.data, np.ndarray):
+                return False
+
+            ix_site = mps.site_ind(site)
+            bond_left = None
+            bond_right = None
+            for ix in T.inds:
+                if ix == ix_site:
+                    continue
+                if site > 0 and ix in mps[site - 1].inds:
+                    bond_left = ix
+                elif site < mps.L - 1 and ix in mps[site + 1].inds:
+                    bond_right = ix
+
+            source_inds = []
+            if bond_left is not None:
+                source_inds.append(bond_left)
+            source_inds.append(ix_site)
+            if bond_right is not None:
+                source_inds.append(bond_right)
+            data = T.data if tuple(source_inds) == T.inds else np.transpose(
+                T.data, axis_map(T.inds, tuple(source_inds))
+            )
+            if bond_left is None:
+                data = data.reshape((1, *data.shape))
+            if bond_right is None:
+                data = data.reshape((*data.shape, 1))
+
+            tensors.append(data)
+            metas.append((T, bond_left, ix_site, bond_right))
+
+        gate_dims = tuple(mps.ind_size(mps.site_ind(site)) for site in where)
+        gate = np.asarray(G)
+        if gate.ndim != 4:
+            gate = gate.reshape(gate_dims * 2)
+        if i0 > j0:
+            gate = np.transpose(gate, (1, 0, 3, 2))
+            absorb_gate = _ABSORB_MAP["left"]
+        else:
+            absorb_gate = _ABSORB_MAP["right"]
+
+        arrays = long_range_gate_split_forward(
+            tensors,
+            gate,
+            _ABSORB_MAP["left"],
+            absorb_gate,
+            compress_opts.get("cutoff", 1e-10),
+            _CUTOFF_MODE_MAP[compress_opts.get("cutoff_mode", "rsum2")],
+            -1 if compress_opts.get("max_bond") is None else compress_opts["max_bond"],
+            0 if compress_opts.get("renorm") is None else compress_opts.get("renorm"),
+        )
+        if arrays is None:
+            return False
+
+        for arr, (T, bond_left, ix_site, bond_right) in zip(arrays, metas):
+            data = np.asarray(arr)
+            if bond_left is None:
+                data = data.reshape(data.shape[1:])
+            if bond_right is None:
+                data = data.reshape(data.shape[:-1])
+            source_inds = []
+            if bond_left is not None:
+                source_inds.append(bond_left)
+            source_inds.append(ix_site)
+            if bond_right is not None:
+                source_inds.append(bond_right)
+            if tuple(source_inds) != T.inds:
+                data = np.transpose(data, axis_map(tuple(source_inds), T.inds))
+            T.modify(data=data)
+
+        if info is not None:
+            info["cur_orthog"] = (i + 1, i + 1)
+        return mps
+
+    @staticmethod
+    def _prepare_swap_chain(i, f, compress_opts):
+        if i == f:
+            return (), compress_opts
+
+        if i < f:
+            js = range(i, f)
+            absorb = "right"
+        else:
+            js = range(i - 1, f - 1, -1)
+            absorb = "left"
+
+        if compress_opts.get("absorb", None) == absorb:
+            return js, compress_opts
+
+        chain_opts = dict(compress_opts)
+        chain_opts.setdefault("absorb", absorb)
+        return js, chain_opts
+
+    @classmethod
+    def _swap_chain_with_compress_impl(
+        cls, mps, js, info=None, **compress_opts
+    ):
+        if not js:
+            return mps
+
+        set_default_compress_mode(compress_opts, mps.cyclic)
+        swap_adjacent = cls._swap_sites_with_compress_impl
+        for j in js:
+            swap_adjacent(mps, j, j + 1, info=info, inplace=True, **compress_opts)
+
+        return mps
+
+    def _swap_sites_with_compress_impl(
         self, i, j, info=None, inplace=False, **compress_opts
     ):
         """Swap sites ``i`` and ``j`` by contracting, then splitting with the
@@ -2109,15 +2500,24 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
             Supplied to :func:`~quimb.tensor.tensor_core.tensor_split`.
         """
         mps = self if inplace else self.copy()
-
         i, j = sorted((i, j))
         if i + 1 != j:
-            set_default_compress_mode(compress_opts, self.cyclic)
-            mps.swap_site_to_(j, i, info=info, **compress_opts)
+            down_js, down_opts = type(mps)._prepare_swap_chain(
+                j, i, compress_opts
+            )
+            type(mps)._swap_chain_with_compress_impl(
+                mps, down_js, info=info, **down_opts
+            )
             # first site is now at j + 1, move back up
-            mps.swap_site_to_(i + 1, j, info=info, **compress_opts)
+            up_js, up_opts = type(mps)._prepare_swap_chain(
+                i + 1, j, compress_opts
+            )
+            type(mps)._swap_chain_with_compress_impl(
+                mps, up_js, info=info, **up_opts
+            )
             return mps
 
+        set_default_compress_mode(compress_opts, self.cyclic)
         mps.canonicalize_((i, j), info=info)
 
         # get site tensors and indices
@@ -2125,16 +2525,9 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
         Ti, Tj = mps[i], mps[j]
         (bond_ix,) = Ti.bonds(Tj)
 
-        # split the contracted tensor, swapping the site indices
-        Tij = Ti @ Tj
+        # prepare the split, swapping the site indices
         lix = [ix for ix in Ti.inds if ix != bond_ix and ix != ix_i] + [ix_j]
         rix = [ix_i] + [ix for ix in Tj.inds if ix != bond_ix and ix != ix_j]
-        set_default_compress_mode(compress_opts, self.cyclic)
-        sTi, sTj = Tij.split(
-            lix, right_inds=rix, get="arrays", **compress_opts
-        )
-
-        # restore the original tensor index order without creating wrappers
         bond_pos = object()
         left_split_inds = (*lix, bond_pos)
         right_split_inds = (bond_pos, *rix)
@@ -2146,16 +2539,50 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
             bond_pos if ix == bond_ix else ix_i if ix == ix_j else ix
             for ix in Tj.inds
         )
-        sTi = do(
-            "transpose",
-            sTi,
-            tuple(left_split_inds.index(ix) for ix in ti_inds),
-        )
-        sTj = do(
-            "transpose",
-            sTj,
-            tuple(right_split_inds.index(ix) for ix in tj_inds),
-        )
+
+        arrays = None
+        if (
+            compress_opts.get("cutoff_mode", "rsum2") in ("rel", "rsum2", 2, 4)
+            and compress_opts.get("method", "auto") in ("auto", "svd")
+        ):
+            left_env_inds = tuple(ix for ix in Ti.inds if ix not in (bond_ix, ix_i))
+            right_env_inds = tuple(ix for ix in Tj.inds if ix not in (bond_ix, ix_j))
+            ti_perm = (*left_env_inds, ix_i, bond_ix)
+            tj_perm = (bond_ix, ix_j, *right_env_inds)
+            arrays = adjacent_swap_split(
+                Ti.data,
+                Tj.data,
+                axis_map(Ti.inds, ti_perm),
+                axis_map(Tj.inds, tj_perm),
+                axis_map(left_split_inds, ti_inds),
+                axis_map(right_split_inds, tj_inds),
+                _ABSORB_MAP[compress_opts.get("absorb", "both")],
+                compress_opts.get("cutoff", 1e-10),
+                _CUTOFF_MODE_MAP[compress_opts.get("cutoff_mode", "rsum2")],
+                -1 if compress_opts.get("max_bond") is None else compress_opts["max_bond"],
+                compress_opts.get("renorm", 0),
+            )
+
+        if arrays is None:
+            Tij = Ti @ Tj
+            sTi, sTj = Tij.split(
+                lix, right_inds=rix, get="arrays", **compress_opts
+            )
+        else:
+            sTi, sTj = arrays
+
+        # restore the original tensor index order without creating wrappers
+        if arrays is None:
+            sTi = do(
+                "transpose",
+                sTi,
+                axis_map(left_split_inds, ti_inds),
+            )
+            sTj = do(
+                "transpose",
+                sTj,
+                axis_map(right_split_inds, tj_inds),
+            )
         Ti.modify(data=sTi)
         Tj.modify(data=sTj)
 
@@ -2167,13 +2594,20 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
 
         return mps
 
+    @convert_cur_orthog
+    def swap_sites_with_compress(
+        self, i, j, info=None, inplace=False, **compress_opts
+    ):
+        return self._swap_sites_with_compress_impl(
+            i, j, info=info, inplace=inplace, **compress_opts
+        )
+
     swap_sites_with_compress_ = functools.partialmethod(
         swap_sites_with_compress,
         inplace=True,
     )
 
-    @convert_cur_orthog
-    def swap_site_to(
+    def _swap_site_to_impl(
         self,
         i,
         f,
@@ -2209,21 +2643,23 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
         """
         mps = self if inplace else self.copy()
 
-        if i == f:
-            return mps
-        if i < f:
-            compress_opts.setdefault("absorb", "right")
-            js = range(i, f)
-        if f < i:
-            compress_opts.setdefault("absorb", "left")
-            js = range(i - 1, f - 1, -1)
+        js, chain_opts = type(mps)._prepare_swap_chain(i, f, compress_opts)
+        return type(mps)._swap_chain_with_compress_impl(
+            mps, js, info=info, **chain_opts
+        )
 
-        set_default_compress_mode(compress_opts, self.cyclic)
-        swap_adjacent = mps.swap_sites_with_compress_
-        for j in js:
-            swap_adjacent(j, j + 1, info=info, **compress_opts)
-
-        return mps
+    @convert_cur_orthog
+    def swap_site_to(
+        self,
+        i,
+        f,
+        info=None,
+        inplace=False,
+        **compress_opts,
+    ):
+        return self._swap_site_to_impl(
+            i, f, info=info, inplace=inplace, **compress_opts
+        )
 
     swap_site_to_ = functools.partialmethod(swap_site_to, inplace=True)
 
@@ -2283,9 +2719,31 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
         need_to_swap = i + 1 != j
 
         set_default_compress_mode(compress_opts, self.cyclic)
+        if swap_back:
+            fused = self._gate_with_auto_swap_long_range_kernel(
+                G,
+                where,
+                info=info,
+                swap_back=swap_back,
+                inplace=inplace,
+                **compress_opts,
+            )
+        else:
+            fused = self._gate_with_auto_swap_forward_long_range_kernel(
+                G,
+                where,
+                info=info,
+                swap_back=swap_back,
+                inplace=inplace,
+                **compress_opts,
+            )
+        if fused is not False:
+            return fused
         # move j site adjacent to i site
         if need_to_swap:
-            mps.swap_site_to_(j, i + 1, info=info, **compress_opts)
+            type(mps)._swap_site_to_impl(
+                mps, j, i + 1, info=info, inplace=True, **compress_opts
+            )
 
         # make sure sites are orthog center
         mps.canonicalize_((i, i + 1), info=info)
@@ -2300,7 +2758,9 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
 
         if need_to_swap and swap_back:
             # move j site back to original position
-            mps.swap_site_to_(i + 1, j, info=info, **compress_opts)
+            type(mps)._swap_site_to_impl(
+                mps, i + 1, j, info=info, inplace=True, **compress_opts
+            )
 
         return mps
 

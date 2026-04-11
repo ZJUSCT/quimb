@@ -70,7 +70,10 @@ from .contraction import (
     inds_to_eq,
     inds_to_symbols,
 )
+from ._cxx import axis_map, matrix_svd_split
 from .decomp import (
+    _ABSORB_MAP,
+    _CUTOFF_MODE_MAP,
     array_split,
     array_svals,
     compute_oblique_projectors,
@@ -572,10 +575,24 @@ def tensor_split(
     nleft = len(left_inds)
     nright = len(right_inds)
 
+    numpy_fastpath = isinstance(getattr(T, "data", None), np.ndarray)
+
     if isinstance(T, spla.LinearOperator):
         left_dims = T.ldims
         right_dims = T.rdims
         array = T
+    elif numpy_fastpath:
+        target_inds = (*left_inds, *right_inds)
+        if T.inds == target_inds:
+            array = T.data
+        else:
+            array = np.transpose(T.data, axis_map(T.inds, target_inds))
+
+        left_dims = array.shape[:nleft]
+        right_dims = array.shape[nleft:]
+
+        if (nleft, nright) != (1, 1):
+            array = array.reshape(prod(left_dims), prod(right_dims))
     else:
         TT = T.transpose(*left_inds, *right_inds)
         left_dims = TT.shape[:nleft]
@@ -592,35 +609,61 @@ def tensor_split(
     if get == "values":
         s = array_svals(array, method=method, **kwargs)
         if matrix_svals:
-            s = do("diag", s)
+            s = np.diag(s) if isinstance(s, np.ndarray) else do("diag", s)
         return s
 
-    # do the matrix decomposition!
-    left, s, right = array_split(
-        array,
-        method=method,
-        absorb=absorb,
-        max_bond=max_bond,
-        cutoff=cutoff,
-        cutoff_mode=cutoff_mode,
-        renorm=renorm,
-        info=info,
-        **kwargs,
-    )
+    left = s = right = None
+    if (
+        numpy_fastpath
+        and isinstance(array, np.ndarray)
+        and absorb is not None
+        and method in ("auto", "svd")
+        and cutoff_mode in ("abs", "rel", "sum2", "rsum2", "sum1", "rsum1", 1, 2, 3, 4, 5, 6)
+    ):
+        arrays = matrix_svd_split(
+            array,
+            _ABSORB_MAP[absorb],
+            cutoff,
+            _CUTOFF_MODE_MAP[cutoff_mode],
+            -1 if max_bond is None else max_bond,
+            0 if renorm is None else renorm,
+        )
+        if arrays is not None:
+            left, right = arrays
+
+    if left is None:
+        # do the matrix decomposition!
+        left, s, right = array_split(
+            array,
+            method=method,
+            absorb=absorb,
+            max_bond=max_bond,
+            cutoff=cutoff,
+            cutoff_mode=cutoff_mode,
+            renorm=renorm,
+            info=info,
+            **kwargs,
+        )
     # note `s` itself will be None unless `absorb=None` is specified
 
     if nleft != 1 and left is not None:
         # unfuse dangling left indices
-        left = do("reshape", left, (*left_dims, shape(left)[-1]))
+        if isinstance(left, np.ndarray):
+            left = left.reshape((*left_dims, left.shape[-1]))
+        else:
+            left = do("reshape", left, (*left_dims, shape(left)[-1]))
 
     if nright != 1 and right is not None:
         # unfuse dangling right indices
-        right = do("reshape", right, (shape(right)[0], *right_dims))
+        if isinstance(right, np.ndarray):
+            right = right.reshape((right.shape[0], *right_dims))
+        else:
+            right = do("reshape", right, (shape(right)[0], *right_dims))
 
     if get == "arrays":
         if absorb is None:
             if matrix_svals:
-                s = do("diag", s)
+                s = np.diag(s) if isinstance(s, np.ndarray) else do("diag", s)
             return left, s, right
         return left, right
 
@@ -664,7 +707,7 @@ def tensor_split(
         # need to also wrap the singular values as a tensor
         stags = T.tags | tags_to_oset(stags)
         if matrix_svals:
-            s = do("diag", s)
+            s = np.diag(s) if isinstance(s, np.ndarray) else do("diag", s)
             Ts = Tensor(data=s, inds=(bond_ind_l, bond_ind_r), tags=stags)
         else:
             Ts = Tensor(data=s, inds=(bond_ind,), tags=stags)
