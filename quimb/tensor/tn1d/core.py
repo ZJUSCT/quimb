@@ -2140,6 +2140,8 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
             gate = gate.reshape(gate_dims * 2)
 
         absorb = compress_opts.get("absorb", "auto")
+        if absorb == "auto":
+            absorb = "right"
         method = compress_opts.get("method", "auto")
         cutoff = compress_opts.get("cutoff", 1e-10)
         cutoff_mode = compress_opts.get("cutoff_mode", "rsum2")

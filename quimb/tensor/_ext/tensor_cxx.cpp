@@ -24,9 +24,18 @@ using SteadyClock = std::chrono::steady_clock;
 // of extern declarations with a name prefix controlled by macro.
 
 #ifdef USE_MKL
-  #define BLAS_PREFIX(x) x          // MKL: LAPACKE_zgesdd, cblas_zgemm
+  #define BLAS_PREFIX(x) x          // MKL/AOCL: LAPACKE_zgesdd, cblas_zgemm
 #else
   #define BLAS_PREFIX(x) scipy_##x  // OpenBLAS: scipy_LAPACKE_zgesdd, scipy_cblas_zgemm
+#endif
+
+// USE_MKL controls symbol names; USE_MKL_THREADS controls MKL-specific threading API
+#ifndef USE_MKL_THREADS
+  #ifdef USE_MKL
+    #define USE_MKL_THREADS 1
+  #else
+    #define USE_MKL_THREADS 0
+  #endif
 #endif
 
 extern "C" int BLAS_PREFIX(LAPACKE_zgesdd)(
@@ -325,6 +334,76 @@ struct SplitPairResult {
     std::vector<std::complex<double>> right_data;
 };
 
+// ---- SVD profiling (enabled by QUIMB_TENSOR_CXX_SVD_PROFILE=1) ----
+struct SVDProfile {
+    bool enabled = false;
+    int total_calls = 0;
+    int full_svd_calls = 0;
+    int rsvd_calls = 0;
+    int precheck_calls = 0;
+    int precheck_full_keep = 0;
+    // size bins: minmn in (<32, 32-64, 64-128, 128-256, 256-512, 512-1024, >1024)
+    int size_bins[7] = {};
+    // keep/minmn ratio bins: (<10%, 10-30%, 30-50%, 50-80%, >80%)
+    int keep_ratio_bins[5] = {};
+    // max_bond bins: (-1/None, <=32, <=64, <=128, <=256, <=512, >512)
+    int max_bond_bins[7] = {};
+    // detailed samples (m, n, keep, minmn, max_bond)
+    std::vector<std::tuple<int,int,int,int,int>> samples;
+    int max_samples = 10000;
+};
+
+static SVDProfile& get_svd_profile() {
+    static SVDProfile prof;
+    if (!prof.enabled) {
+        const char* env = std::getenv("QUIMB_TENSOR_CXX_SVD_PROFILE");
+        prof.enabled = (env != nullptr && env[0] == '1');
+        const char* max_env = std::getenv("QUIMB_TENSOR_CXX_SVD_PROFILE_MAX_SAMPLES");
+        if (max_env != nullptr) {
+            prof.max_samples = std::atoi(max_env);
+            if (prof.max_samples <= 0) prof.max_samples = 10000;
+        }
+    }
+    return prof;
+}
+
+static void svd_profile_record(int m, int n, int keep, int minmn, int max_bond) {
+    SVDProfile& prof = get_svd_profile();
+    if (!prof.enabled) return;
+    prof.total_calls++;
+
+    // size bin
+    if (minmn < 32) prof.size_bins[0]++;
+    else if (minmn < 64) prof.size_bins[1]++;
+    else if (minmn < 128) prof.size_bins[2]++;
+    else if (minmn < 256) prof.size_bins[3]++;
+    else if (minmn < 512) prof.size_bins[4]++;
+    else if (minmn < 1024) prof.size_bins[5]++;
+    else prof.size_bins[6]++;
+
+    // keep ratio bin
+    double ratio = (minmn > 0) ? static_cast<double>(keep) / static_cast<double>(minmn) : 1.0;
+    if (ratio < 0.1) prof.keep_ratio_bins[0]++;
+    else if (ratio < 0.3) prof.keep_ratio_bins[1]++;
+    else if (ratio < 0.5) prof.keep_ratio_bins[2]++;
+    else if (ratio < 0.8) prof.keep_ratio_bins[3]++;
+    else prof.keep_ratio_bins[4]++;
+
+    // max_bond bin
+    if (max_bond <= 0) prof.max_bond_bins[0]++;
+    else if (max_bond <= 32) prof.max_bond_bins[1]++;
+    else if (max_bond <= 64) prof.max_bond_bins[2]++;
+    else if (max_bond <= 128) prof.max_bond_bins[3]++;
+    else if (max_bond <= 256) prof.max_bond_bins[4]++;
+    else if (max_bond <= 512) prof.max_bond_bins[5]++;
+    else prof.max_bond_bins[6]++;
+
+    // detailed sample (up to max_samples)
+    if (static_cast<int>(prof.samples.size()) < prof.max_samples) {
+        prof.samples.emplace_back(m, n, keep, minmn, max_bond);
+    }
+}
+
 static SplitPairResult split_matrix_to_pair_result(
     std::vector<std::complex<double>>& a,
     int m,
@@ -364,6 +443,7 @@ static SplitPairResult split_matrix_to_pair_result(
             throw std::runtime_error("lapacke_zgesdd(jobz=N) failed with info=" + std::to_string(values_info));
         }
         const std::size_t keep_only = choose_keep(s_only, cutoff, cutoff_mode, max_bond);
+        svd_profile_record(m, n, static_cast<int>(keep_only), minmn, max_bond);
         if (profile != nullptr && profile->enabled) {
             if (gate_stage) {
                 profile->gate_svd_calls += 1;
@@ -474,6 +554,7 @@ static SplitPairResult split_matrix_to_pair_result(
     }
 
     const std::size_t keep = choose_keep(s, cutoff, cutoff_mode, max_bond);
+    svd_profile_record(m, n, static_cast<int>(keep), minmn, max_bond);
     if (profile != nullptr && profile->enabled && absorb == 0) {
         if (gate_stage) {
             profile->gate_svd_calls += 1;
@@ -927,6 +1008,7 @@ py::tuple matrix_svd_split(
     }
 
     const std::size_t keep = choose_keep(s, cutoff, cutoff_mode, max_bond);
+    svd_profile_record(m, n, static_cast<int>(keep), minmn, max_bond);
 
     double old_norm = 0.0;
     double new_norm = 0.0;
@@ -1106,6 +1188,7 @@ py::tuple adjacent_swap_split(
     }
 
     const std::size_t keep = choose_keep(s, cutoff, cutoff_mode, max_bond);
+    svd_profile_record(m, n, static_cast<int>(keep), minmn, max_bond);
 
     double old_norm = 0.0;
     double new_norm = 0.0;
@@ -1152,6 +1235,22 @@ py::tuple adjacent_swap_split(
     return py::make_tuple(left_p, right_p);
 }
 
+// --- Timing instrumentation for adjacent_gate_split ---
+struct AdjGateTiming {
+    double t_input_copy = 0;
+    double t_gemm = 0;
+    double t_gate_apply = 0;
+    double t_svd = 0;
+    double t_postprocess = 0;
+    double t_output_copy = 0;
+    double t_total = 0;
+    long long call_count = 0;
+    long long total_input_bytes = 0;
+    long long total_output_bytes = 0;
+    long long svd_mn_max = 0;
+};
+static AdjGateTiming g_adj_timing;
+
 py::tuple adjacent_gate_split(
     py::array ti_obj,
     py::array tj_obj,
@@ -1167,6 +1266,7 @@ py::tuple adjacent_gate_split(
     int max_bond,
     int renorm
 ) {
+    auto t_total_start = std::chrono::high_resolution_clock::now();
     auto ti_info = ti_obj.request();
     auto tj_info = tj_obj.request();
     auto gate_info = gate_obj.request();
@@ -1203,42 +1303,51 @@ py::tuple adjacent_gate_split(
     std::vector<py::ssize_t> tj_perm = tuple_to_vector(tj_input_axes);
     std::vector<py::ssize_t> gate_perm = tuple_to_vector(gate_input_axes);
 
-    std::vector<std::complex<double>> ti_data;
-    std::vector<std::complex<double>> tj_data;
-    std::vector<std::complex<double>> gate_data;
+    auto t0 = std::chrono::high_resolution_clock::now();
+    // Use pointers directly when data is contiguous + identity-ordered (avoids copy).
+    // Storage vectors are only allocated when permutation is needed.
+    std::vector<std::complex<double>> ti_data_storage;
+    std::vector<std::complex<double>> tj_data_storage;
+    std::vector<std::complex<double>> gate_data_storage;
+    const std::complex<double>* ti_data;
+    const std::complex<double>* tj_data;
+    const std::complex<double>* gate_data;
+    std::size_t ti_data_size, tj_data_size, gate_data_size;
+
     if (is_identity_order(ti_perm) &&
         is_row_major_contiguous<std::complex<double>>(ti_src_shape, ti_src_strides_elem)) {
-        ti_data.assign(
-            ti_ptr,
-            ti_ptr + product(ti_src_shape, 0, ti_src_shape.size())
-        );
+        ti_data = ti_ptr;
+        ti_data_size = product(ti_src_shape, 0, ti_src_shape.size());
     } else {
-        ti_data = permute_copy_to_contiguous(
+        ti_data_storage = permute_copy_to_contiguous(
             ti_ptr, ti_src_shape, ti_src_strides_elem, ti_perm
         );
+        ti_data = ti_data_storage.data();
+        ti_data_size = ti_data_storage.size();
     }
     if (is_identity_order(tj_perm) &&
         is_row_major_contiguous<std::complex<double>>(tj_src_shape, tj_src_strides_elem)) {
-        tj_data.assign(
-            tj_ptr,
-            tj_ptr + product(tj_src_shape, 0, tj_src_shape.size())
-        );
+        tj_data = tj_ptr;
+        tj_data_size = product(tj_src_shape, 0, tj_src_shape.size());
     } else {
-        tj_data = permute_copy_to_contiguous(
+        tj_data_storage = permute_copy_to_contiguous(
             tj_ptr, tj_src_shape, tj_src_strides_elem, tj_perm
         );
+        tj_data = tj_data_storage.data();
+        tj_data_size = tj_data_storage.size();
     }
     if (is_identity_order(gate_perm) &&
         is_row_major_contiguous<std::complex<double>>(gate_src_shape, gate_src_strides_elem)) {
-        gate_data.assign(
-            gate_ptr,
-            gate_ptr + product(gate_src_shape, 0, gate_src_shape.size())
-        );
+        gate_data = gate_ptr;
+        gate_data_size = product(gate_src_shape, 0, gate_src_shape.size());
     } else {
-        gate_data = permute_copy_to_contiguous(
+        gate_data_storage = permute_copy_to_contiguous(
             gate_ptr, gate_src_shape, gate_src_strides_elem, gate_perm
         );
+        gate_data = gate_data_storage.data();
+        gate_data_size = gate_data_storage.size();
     }
+    auto t1 = std::chrono::high_resolution_clock::now();
 
     std::vector<py::ssize_t> ti_shape(ti_perm.size());
     std::vector<py::ssize_t> tj_shape(tj_perm.size());
@@ -1286,18 +1395,19 @@ py::tuple adjacent_gate_split(
         static_cast<int>(dj * right_env),
         static_cast<int>(bond),
         &alpha,
-        ti_data.data(),
+        const_cast<std::complex<double>*>(ti_data),
         static_cast<int>(bond),
-        tj_data.data(),
+        const_cast<std::complex<double>*>(tj_data),
         static_cast<int>(dj * right_env),
         &beta,
         temp.data(),
         static_cast<int>(dj * right_env)
     );
+    auto t2 = std::chrono::high_resolution_clock::now();
 
     const std::size_t rows = left_env * do_l;
     const std::size_t cols = do_r * right_env;
-    std::vector<std::complex<double>> a(rows * cols, std::complex<double>(0.0, 0.0));
+    std::vector<std::complex<double>> a(rows * cols);  // gate loop fills all elements
     for (std::size_t l = 0; l < left_env; ++l) {
         for (std::size_t r = 0; r < right_env; ++r) {
             for (std::size_t ol = 0; ol < do_l; ++ol) {
@@ -1319,6 +1429,7 @@ py::tuple adjacent_gate_split(
             }
         }
     }
+    auto t3 = std::chrono::high_resolution_clock::now();
 
     const int m = static_cast<int>(rows);
     const int n = static_cast<int>(cols);
@@ -1342,8 +1453,10 @@ py::tuple adjacent_gate_split(
     if (info != 0) {
         throw std::runtime_error("lapacke_zgesdd failed with info=" + std::to_string(info));
     }
+    auto t4 = std::chrono::high_resolution_clock::now();
 
     const std::size_t keep = choose_keep(s, cutoff, cutoff_mode, max_bond);
+    svd_profile_record(m, n, static_cast<int>(keep), minmn, max_bond);
 
     double old_norm = 0.0;
     double new_norm = 0.0;
@@ -1355,24 +1468,10 @@ py::tuple adjacent_gate_split(
         ? std::pow(old_norm / new_norm, 1.0 / renorm)
         : 1.0;
 
-    std::vector<std::complex<double>> left_data(rows * keep);
-    std::vector<std::complex<double>> right_data(keep * cols);
-    for (std::size_t k = 0; k < keep; ++k) {
-        const double sval = s[k] * scale;
-        const double factor_left =
-            (absorb == 0) ? std::sqrt(sval) :
-            (absorb == -1) ? sval : 1.0;
-        const double factor_right =
-            (absorb == 0) ? std::sqrt(sval) :
-            (absorb == 1) ? sval : 1.0;
-        for (std::size_t r = 0; r < rows; ++r) {
-            left_data[r * keep + k] = u[r * minmn + k] * factor_left;
-        }
-        for (std::size_t c = 0; c < cols; ++c) {
-            right_data[k * cols + c] = vh[k * cols + c] * factor_right;
-        }
-    }
-
+    // --- Fused: extract keep columns + absorb + fast output permutation ---
+    // Common target_axes patterns: 3D→(0,2,1), 2D→(1,0), identity.
+    // Instead of allocate→fill→permute, write directly from SVD u/vh
+    // into the final numpy array with absorb factors applied in one pass.
     std::vector<py::ssize_t> left_shape(ti_shape.begin(), ti_shape.begin() + left_rank);
     left_shape.push_back(static_cast<py::ssize_t>(do_l));
     left_shape.push_back(static_cast<py::ssize_t>(keep));
@@ -1382,12 +1481,163 @@ py::tuple adjacent_gate_split(
     };
     right_shape.insert(right_shape.end(), tj_shape.begin() + 2, tj_shape.end());
 
-    auto left_p = permute_copy_from_contiguous(
-        left_data, left_shape, tuple_to_vector(ti_target_axes)
-    );
-    auto right_p = permute_copy_from_contiguous(
-        right_data, right_shape, tuple_to_vector(tj_target_axes)
-    );
+    auto left_target = tuple_to_vector(ti_target_axes);
+    auto right_target = tuple_to_vector(tj_target_axes);
+    py::object left_p, right_p;
+
+    // --- LEFT output ---
+    {
+        const std::size_t ndim = left_shape.size();
+        bool fast = false;
+        // (0,2,1) on rank-3: (left_env, do_l, keep) → (left_env, keep, do_l)
+        if (ndim == 3 && left_target.size() == 3 &&
+            left_target[0] == 0 && left_target[1] == 2 && left_target[2] == 1) {
+            auto out = py::array_t<std::complex<double>>(
+                std::vector<py::ssize_t>{left_shape[0], left_shape[2], left_shape[1]});
+            auto* op = static_cast<std::complex<double>*>(out.request().ptr);
+            for (std::size_t k = 0; k < keep; ++k) {
+                const double sval = s[k] * scale;
+                const std::complex<double> f(
+                    (absorb == 0) ? std::sqrt(sval) : (absorb == -1) ? sval : 1.0);
+                for (std::size_t l = 0; l < left_env; ++l) {
+                    for (std::size_t ol = 0; ol < do_l; ++ol) {
+                        op[l * keep * do_l + k * do_l + ol] =
+                            u[(l * do_l + ol) * minmn + k] * f;
+                    }
+                }
+            }
+            left_p = out;
+            fast = true;
+        }
+        // (1,0) on rank-2: (do_l, keep) → (keep, do_l)
+        else if (ndim == 2 && left_target.size() == 2 &&
+                 left_target[0] == 1 && left_target[1] == 0) {
+            auto out = py::array_t<std::complex<double>>(
+                std::vector<py::ssize_t>{left_shape[1], left_shape[0]});
+            auto* op = static_cast<std::complex<double>*>(out.request().ptr);
+            for (std::size_t k = 0; k < keep; ++k) {
+                const double sval = s[k] * scale;
+                const std::complex<double> f(
+                    (absorb == 0) ? std::sqrt(sval) : (absorb == -1) ? sval : 1.0);
+                for (std::size_t r = 0; r < rows; ++r) {
+                    op[k * rows + r] = u[r * minmn + k] * f;
+                }
+            }
+            left_p = out;
+            fast = true;
+        }
+        // Identity: no permutation needed
+        else if (is_identity_order(left_target)) {
+            auto out = py::array_t<std::complex<double>>(left_shape);
+            auto* op = static_cast<std::complex<double>*>(out.request().ptr);
+            for (std::size_t k = 0; k < keep; ++k) {
+                const double fl = (absorb == 0) ? std::sqrt(s[k] * scale) :
+                                  (absorb == -1) ? s[k] * scale : 1.0;
+                for (std::size_t r = 0; r < rows; ++r) {
+                    op[r * keep + k] = u[r * minmn + k] * fl;
+                }
+            }
+            left_p = out;
+            fast = true;
+        }
+        if (!fast) {
+            std::vector<std::complex<double>> left_data(rows * keep);
+            for (std::size_t k = 0; k < keep; ++k) {
+                const double fl = (absorb == 0) ? std::sqrt(s[k] * scale) :
+                                  (absorb == -1) ? s[k] * scale : 1.0;
+                for (std::size_t r = 0; r < rows; ++r) {
+                    left_data[r * keep + k] = u[r * minmn + k] * fl;
+                }
+            }
+            left_p = permute_copy_from_contiguous(left_data, left_shape, left_target);
+        }
+    }
+
+    // --- RIGHT output ---
+    {
+        const std::size_t ndim = right_shape.size();
+        bool fast = false;
+        // (0,2,1) on rank-3: (keep, do_r, right_env) → (keep, right_env, do_r)
+        if (ndim == 3 && right_target.size() == 3 &&
+            right_target[0] == 0 && right_target[1] == 2 && right_target[2] == 1) {
+            auto out = py::array_t<std::complex<double>>(
+                std::vector<py::ssize_t>{right_shape[0], right_shape[2], right_shape[1]});
+            auto* op = static_cast<std::complex<double>*>(out.request().ptr);
+            for (std::size_t k = 0; k < keep; ++k) {
+                const double sval = s[k] * scale;
+                const std::complex<double> f(
+                    (absorb == 0) ? std::sqrt(sval) : (absorb == 1) ? sval : 1.0);
+                for (std::size_t r = 0; r < right_env; ++r) {
+                    for (std::size_t oor = 0; oor < do_r; ++oor) {
+                        op[k * right_env * do_r + r * do_r + oor] =
+                            vh[k * cols + oor * right_env + r] * f;
+                    }
+                }
+            }
+            right_p = out;
+            fast = true;
+        }
+        // (1,0) on rank-2: (keep, do_r) → (do_r, keep)
+        else if (ndim == 2 && right_target.size() == 2 &&
+                 right_target[0] == 1 && right_target[1] == 0) {
+            auto out = py::array_t<std::complex<double>>(
+                std::vector<py::ssize_t>{right_shape[1], right_shape[0]});
+            auto* op = static_cast<std::complex<double>*>(out.request().ptr);
+            for (std::size_t k = 0; k < keep; ++k) {
+                const double sval = s[k] * scale;
+                const std::complex<double> f(
+                    (absorb == 0) ? std::sqrt(sval) : (absorb == 1) ? sval : 1.0);
+                for (std::size_t c = 0; c < cols; ++c) {
+                    op[c * keep + k] = vh[k * cols + c] * f;
+                }
+            }
+            right_p = out;
+            fast = true;
+        }
+        // Identity
+        else if (is_identity_order(right_target)) {
+            auto out = py::array_t<std::complex<double>>(right_shape);
+            auto* op = static_cast<std::complex<double>*>(out.request().ptr);
+            for (std::size_t k = 0; k < keep; ++k) {
+                const double fr = (absorb == 0) ? std::sqrt(s[k] * scale) :
+                                  (absorb == 1) ? s[k] * scale : 1.0;
+                for (std::size_t c = 0; c < cols; ++c) {
+                    op[k * cols + c] = vh[k * cols + c] * fr;
+                }
+            }
+            right_p = out;
+            fast = true;
+        }
+        if (!fast) {
+            std::vector<std::complex<double>> right_data(keep * cols);
+            for (std::size_t k = 0; k < keep; ++k) {
+                const double fr = (absorb == 0) ? std::sqrt(s[k] * scale) :
+                                  (absorb == 1) ? s[k] * scale : 1.0;
+                for (std::size_t c = 0; c < cols; ++c) {
+                    right_data[k * cols + c] = vh[k * cols + c] * fr;
+                }
+            }
+            right_p = permute_copy_from_contiguous(right_data, right_shape, right_target);
+        }
+    }
+    auto t5 = std::chrono::high_resolution_clock::now();
+
+    // Accumulate timing
+    auto ns = [](auto a, auto b) -> double {
+        return std::chrono::duration<double, std::nano>(b - a).count();
+    };
+    g_adj_timing.t_input_copy  += ns(t0, t1);
+    g_adj_timing.t_gemm        += ns(t1, t2);
+    g_adj_timing.t_gate_apply  += ns(t2, t3);
+    g_adj_timing.t_svd         += ns(t3, t4);
+    g_adj_timing.t_postprocess += ns(t4, t5);  // now includes output permute (fused)
+    g_adj_timing.t_output_copy += 0;
+    g_adj_timing.t_total       += ns(t_total_start, t5);
+    g_adj_timing.call_count++;
+    g_adj_timing.total_input_bytes += (long long)(ti_data_size + tj_data_size + gate_data_size) * 16;
+    g_adj_timing.total_output_bytes += (long long)(rows * keep + keep * cols) * 16;
+    if (minmn > g_adj_timing.svd_mn_max) g_adj_timing.svd_mn_max = minmn;
+
     return py::make_tuple(left_p, right_p);
 }
 
@@ -1989,7 +2239,7 @@ py::list long_range_gate_split_forward(
 // Batch adjacent gate split with OpenMP parallelism
 // ---------------------------------------------------------------------------
 
-#ifdef USE_MKL
+#if USE_MKL_THREADS
 extern "C" int MKL_Get_Max_Threads();
 extern "C" void MKL_Set_Num_Threads(int);
 #endif
@@ -2097,6 +2347,7 @@ static BatchGateResult process_batch_gate_item(
 
     // Step 4: Truncate + renorm
     const std::size_t keep = choose_keep(s, cutoff, cutoff_mode, max_bond);
+    svd_profile_record(m, n, static_cast<int>(keep), minmn, max_bond);
     double old_norm = 0.0;
     double new_norm = 0.0;
     if (renorm != 0) {
@@ -2239,7 +2490,7 @@ py::list batch_adjacent_gate_split(
     // ---- Phase 2: Set BLAS threads = 1, release GIL, parallel execute ----
     // Save and restore BLAS thread count
     int saved_blas_threads = 1;
-    #ifdef USE_MKL
+    #if USE_MKL_THREADS
     saved_blas_threads = MKL_Get_Max_Threads();
     MKL_Set_Num_Threads(1);
     #endif
@@ -2257,7 +2508,7 @@ py::list batch_adjacent_gate_split(
     }
 
     // Restore BLAS threads
-    #ifdef USE_MKL
+    #if USE_MKL_THREADS
     MKL_Set_Num_Threads(saved_blas_threads);
     #endif
 
@@ -2314,4 +2565,75 @@ PYBIND11_MODULE(_tensor_cxx, m) {
         &batch_adjacent_gate_split,
         "Batch adjacent gate + split with OpenMP parallelism"
     );
+
+    m.def("get_adj_gate_timing", []() -> py::dict {
+        py::dict d;
+        d["call_count"] = g_adj_timing.call_count;
+        d["t_total"] = g_adj_timing.t_total * 1e-9;
+        d["t_input_copy"] = g_adj_timing.t_input_copy * 1e-9;
+        d["t_gemm"] = g_adj_timing.t_gemm * 1e-9;
+        d["t_gate_apply"] = g_adj_timing.t_gate_apply * 1e-9;
+        d["t_svd"] = g_adj_timing.t_svd * 1e-9;
+        d["t_postprocess"] = g_adj_timing.t_postprocess * 1e-9;
+        d["t_output_copy"] = g_adj_timing.t_output_copy * 1e-9;
+        d["total_input_mb"] = g_adj_timing.total_input_bytes / 1e6;
+        d["total_output_mb"] = g_adj_timing.total_output_bytes / 1e6;
+        d["svd_mn_max"] = g_adj_timing.svd_mn_max;
+        return d;
+    }, "Get timing breakdown for adjacent_gate_split");
+
+    m.def("get_svd_profile_stats", []() -> py::dict {
+        SVDProfile& prof = get_svd_profile();
+        py::dict d;
+        d["enabled"] = prof.enabled;
+        d["total_calls"] = prof.total_calls;
+        d["full_svd_calls"] = prof.full_svd_calls;
+        d["rsvd_calls"] = prof.rsvd_calls;
+        d["precheck_calls"] = prof.precheck_calls;
+        d["precheck_full_keep"] = prof.precheck_full_keep;
+
+        py::list size_hist;
+        const char* size_labels[] = {"<32", "32-64", "64-128", "128-256", "256-512", "512-1024", ">1024"};
+        for (int i = 0; i < 7; i++) {
+            py::dict bin;
+            bin["label"] = size_labels[i];
+            bin["count"] = prof.size_bins[i];
+            size_hist.append(bin);
+        }
+        d["size_histogram"] = size_hist;
+
+        py::list ratio_hist;
+        const char* ratio_labels[] = {"<10%", "10-30%", "30-50%", "50-80%", ">80%"};
+        for (int i = 0; i < 5; i++) {
+            py::dict bin;
+            bin["label"] = ratio_labels[i];
+            bin["count"] = prof.keep_ratio_bins[i];
+            ratio_hist.append(bin);
+        }
+        d["keep_ratio_histogram"] = ratio_hist;
+
+        py::list mb_hist;
+        const char* mb_labels[] = {"None/-1", "<=32", "<=64", "<=128", "<=256", "<=512", ">512"};
+        for (int i = 0; i < 7; i++) {
+            py::dict bin;
+            bin["label"] = mb_labels[i];
+            bin["count"] = prof.max_bond_bins[i];
+            mb_hist.append(bin);
+        }
+        d["max_bond_histogram"] = mb_hist;
+
+        py::list samples;
+        for (const auto& s : prof.samples) {
+            py::tuple t(5);
+            t[0] = std::get<0>(s);  // m
+            t[1] = std::get<1>(s);  // n
+            t[2] = std::get<2>(s);  // keep
+            t[3] = std::get<3>(s);  // minmn
+            t[4] = std::get<4>(s);  // max_bond
+            samples.append(t);
+        }
+        d["samples"] = samples;
+
+        return d;
+    }, "Get SVD profiling statistics");
 }

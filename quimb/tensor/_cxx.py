@@ -142,6 +142,16 @@ def adjacent_gate_split(*args):
     return _adjacent_gate_split_cxx(*args)
 
 
+def _debug_adjacent_gate_split():
+    """Debug helper - returns info about the wrapper state."""
+    return {
+        "cxx_func": _adjacent_gate_split_cxx is not None,
+        "USE": os.environ.get("QUIMB_USE_TENSOR_CXX"),
+        "ADJ": os.environ.get("QUIMB_USE_TENSOR_CXX_ADJ_GATE_SPLIT"),
+        "MAX_WORK": int(os.environ.get("QUIMB_TENSOR_CXX_MAX_WORK", "0")),
+    }
+
+
 def long_range_gate_split(*args):
     if (
         _long_range_gate_split_cxx is None
