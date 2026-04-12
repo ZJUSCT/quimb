@@ -53,6 +53,7 @@ try:
         long_range_gate_split_forward as _long_range_gate_split_forward_cxx,
     )
     from ._tensor_cxx import matrix_svd_split as _matrix_svd_split_cxx
+    from ._tensor_cxx import batch_adjacent_gate_split as _batch_gate_split_cxx
 except ImportError:  # pragma: no cover - optional extension
     _axis_map_cxx = None
     _adjacent_gate_split_cxx = None
@@ -60,6 +61,7 @@ except ImportError:  # pragma: no cover - optional extension
     _long_range_gate_split_cxx = None
     _long_range_gate_split_forward_cxx = None
     _matrix_svd_split_cxx = None
+    _batch_gate_split_cxx = None
 
 
 def axis_map(source, target):
@@ -173,3 +175,49 @@ def matrix_svd_split(*args):
     ):
         return None
     return _matrix_svd_split_cxx(*args)
+
+
+def batch_adjacent_gate_split(
+    ti_list, tj_list, gate_list,
+    ti_axes_list, tj_axes_list, gate_perms_list,
+    left_targets_list, right_targets_list,
+    absorb_list,
+    cutoff, cutoff_mode, max_bond, renorm,
+    num_threads=0,
+):
+    """Apply N independent adjacent gate splits in parallel via OpenMP.
+
+    All lists must have the same length N. Each element corresponds to
+    one independent gate operation on non-overlapping qubit pairs.
+
+    Returns list of (left_array, right_array) or None if unavailable.
+    """
+    if (
+        _batch_gate_split_cxx is None
+        or os.environ.get("QUIMB_USE_TENSOR_CXX") != "1"
+        or os.environ.get("QUIMB_USE_TENSOR_CXX_BATCH") != "1"
+    ):
+        return None
+    n = len(ti_list)
+    if n == 0:
+        return []
+
+    if num_threads <= 0:
+        # Auto-detect: min(N, physical cores)
+        try:
+            num_threads = min(n, len(os.sched_getaffinity(0)) // 2)
+        except AttributeError:
+            num_threads = min(n, (os.cpu_count() or 1) // 2)
+    num_threads = max(1, num_threads)
+
+    try:
+        return _batch_gate_split_cxx(
+            ti_list, tj_list, gate_list,
+            ti_axes_list, tj_axes_list, gate_perms_list,
+            left_targets_list, right_targets_list,
+            absorb_list,
+            cutoff, cutoff_mode, max_bond, renorm,
+            num_threads,
+        )
+    except Exception:
+        return None

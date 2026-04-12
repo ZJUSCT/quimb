@@ -1985,6 +1985,302 @@ py::list long_range_gate_split_forward(
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// Batch adjacent gate split with OpenMP parallelism
+// ---------------------------------------------------------------------------
+
+#ifdef USE_MKL
+extern "C" int MKL_Get_Max_Threads();
+extern "C" void MKL_Set_Num_Threads(int);
+#endif
+
+struct BatchGateWorkItem {
+    // Input data (contiguous, row-major)
+    std::vector<std::complex<double>> ti_data;
+    std::vector<std::complex<double>> tj_data;
+    std::vector<std::complex<double>> gate_data;
+    // Tensor shapes (after permutation)
+    std::vector<py::ssize_t> ti_shape;
+    std::vector<py::ssize_t> tj_shape;
+    // Gate output dimensions
+    std::size_t do_l;
+    std::size_t do_r;
+    // Per-gate absorb mode
+    int absorb;
+    // Target axis permutations
+    std::vector<py::ssize_t> ti_target_axes;
+    std::vector<py::ssize_t> tj_target_axes;
+};
+
+struct BatchGateResult {
+    std::vector<std::complex<double>> left_data;
+    std::vector<std::complex<double>> right_data;
+    std::vector<py::ssize_t> left_shape;
+    std::vector<py::ssize_t> right_shape;
+    bool valid;
+};
+
+static BatchGateResult process_batch_gate_item(
+    const BatchGateWorkItem& item,
+    double cutoff,
+    int cutoff_mode,
+    int max_bond,
+    int renorm
+) {
+    BatchGateResult result;
+    result.valid = false;
+
+    const std::size_t left_rank = item.ti_shape.size() - 2;
+    const std::size_t right_rank = item.tj_shape.size() - 2;
+    const std::size_t left_env = product(item.ti_shape, 0, left_rank);
+    const std::size_t di = static_cast<std::size_t>(item.ti_shape[left_rank]);
+    const std::size_t bond = static_cast<std::size_t>(item.ti_shape[left_rank + 1]);
+    const std::size_t dj = static_cast<std::size_t>(item.tj_shape[1]);
+    const std::size_t right_env = product(item.tj_shape, 2, item.tj_shape.size());
+    const std::size_t do_l = item.do_l;
+    const std::size_t do_r = item.do_r;
+
+    // Step 1: Contract ti @ tj
+    std::vector<std::complex<double>> temp(left_env * di * dj * right_env);
+    const std::complex<double> alpha = 1.0;
+    const std::complex<double> beta = 0.0;
+    scipy_cblas_zgemm(
+        CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
+        static_cast<int>(left_env * di),
+        static_cast<int>(dj * right_env),
+        static_cast<int>(bond),
+        &alpha, item.ti_data.data(), static_cast<int>(bond),
+        item.tj_data.data(), static_cast<int>(dj * right_env),
+        &beta, temp.data(), static_cast<int>(dj * right_env)
+    );
+
+    // Step 2: Apply gate
+    const std::size_t rows = left_env * do_l;
+    const std::size_t cols = do_r * right_env;
+    std::vector<std::complex<double>> a(rows * cols, std::complex<double>(0.0, 0.0));
+    for (std::size_t l = 0; l < left_env; ++l) {
+        for (std::size_t r = 0; r < right_env; ++r) {
+            for (std::size_t ol = 0; ol < do_l; ++ol) {
+                const std::size_t row = l * do_l + ol;
+                for (std::size_t oor = 0; oor < do_r; ++oor) {
+                    const std::size_t col = oor * right_env + r;
+                    std::complex<double> acc = 0.0;
+                    for (std::size_t il = 0; il < di; ++il) {
+                        for (std::size_t ir = 0; ir < dj; ++ir) {
+                            const std::size_t gate_offset =
+                                ((ol * do_r + oor) * di + il) * dj + ir;
+                            const std::size_t temp_offset =
+                                ((l * di + il) * dj + ir) * right_env + r;
+                            acc += item.gate_data[gate_offset] * temp[temp_offset];
+                        }
+                    }
+                    a[row * cols + col] = acc;
+                }
+            }
+        }
+    }
+
+    // Step 3: SVD
+    const int m = static_cast<int>(rows);
+    const int n = static_cast<int>(cols);
+    const int minmn = std::min(m, n);
+    std::vector<double> s(minmn);
+    std::vector<std::complex<double>> u(rows * minmn);
+    std::vector<std::complex<double>> vh(minmn * cols);
+    const int info = scipy_LAPACKE_zgesdd(
+        LAPACK_ROW_MAJOR, 'S', m, n,
+        a.data(), n, s.data(), u.data(), minmn, vh.data(), n
+    );
+    if (info != 0) {
+        return result;
+    }
+
+    // Step 4: Truncate + renorm
+    const std::size_t keep = choose_keep(s, cutoff, cutoff_mode, max_bond);
+    double old_norm = 0.0;
+    double new_norm = 0.0;
+    if (renorm != 0) {
+        for (double v : s) old_norm += std::pow(v, renorm);
+        for (std::size_t i = 0; i < keep; ++i) new_norm += std::pow(s[i], renorm);
+    }
+    const double scale = (renorm != 0 && new_norm > 0.0)
+        ? std::pow(old_norm / new_norm, 1.0 / renorm)
+        : 1.0;
+
+    // Step 5: Scale + distribute singular values
+    result.left_data.resize(rows * keep);
+    result.right_data.resize(keep * cols);
+    for (std::size_t k = 0; k < keep; ++k) {
+        const double sval = s[k] * scale;
+        const double factor_left =
+            (item.absorb == 0) ? std::sqrt(sval) :
+            (item.absorb == -1) ? sval : 1.0;
+        const double factor_right =
+            (item.absorb == 0) ? std::sqrt(sval) :
+            (item.absorb == 1) ? sval : 1.0;
+        for (std::size_t rr = 0; rr < rows; ++rr) {
+            result.left_data[rr * keep + k] = u[rr * minmn + k] * factor_left;
+        }
+        for (std::size_t c = 0; c < cols; ++c) {
+            result.right_data[k * cols + c] = vh[k * cols + c] * factor_right;
+        }
+    }
+
+    // Step 6: Compute output shapes
+    result.left_shape.assign(item.ti_shape.begin(), item.ti_shape.begin() + left_rank);
+    result.left_shape.push_back(static_cast<py::ssize_t>(do_l));
+    result.left_shape.push_back(static_cast<py::ssize_t>(keep));
+    result.right_shape = {
+        static_cast<py::ssize_t>(keep),
+        static_cast<py::ssize_t>(do_r)
+    };
+    result.right_shape.insert(result.right_shape.end(), item.tj_shape.begin() + 2, item.tj_shape.end());
+
+    result.valid = true;
+    return result;
+}
+
+
+py::list batch_adjacent_gate_split(
+    py::list ti_objs,
+    py::list tj_objs,
+    py::list gate_objs,
+    py::list ti_axes_list,
+    py::list tj_axes_list,
+    py::list gate_perms_list,
+    py::list ti_target_axes_list,
+    py::list tj_target_axes_list,
+    py::list absorb_list,
+    double cutoff,
+    int cutoff_mode,
+    int max_bond,
+    int renorm,
+    int num_threads
+) {
+    const std::size_t N = ti_objs.size();
+    if (N == 0) return py::list();
+
+    // ---- Phase 1: Pre-process (GIL held) ----
+    std::vector<BatchGateWorkItem> work_items(N);
+    for (std::size_t i = 0; i < N; ++i) {
+        auto& item = work_items[i];
+
+        // Get numpy arrays
+        auto ti_obj = ti_objs[i].cast<py::array>();
+        auto tj_obj = tj_objs[i].cast<py::array>();
+        auto gate_obj = gate_objs[i].cast<py::array>();
+
+        auto ti_info = ti_obj.request();
+        auto tj_info = tj_obj.request();
+        auto gate_info = gate_obj.request();
+
+        const auto* ti_ptr = static_cast<std::complex<double>*>(ti_info.ptr);
+        const auto* tj_ptr = static_cast<std::complex<double>*>(tj_info.ptr);
+        const auto* gate_ptr = static_cast<std::complex<double>*>(gate_info.ptr);
+
+        // Convert strides to element counts
+        auto strides_to_elem = [](const auto& info) {
+            std::vector<py::ssize_t> result;
+            result.reserve(info.strides.size());
+            for (auto s : info.strides)
+                result.push_back(s / static_cast<py::ssize_t>(sizeof(std::complex<double>)));
+            return result;
+        };
+        auto ti_strides = strides_to_elem(ti_info);
+        auto tj_strides = strides_to_elem(tj_info);
+        auto gate_strides = strides_to_elem(gate_info);
+
+        // Permutations
+        auto ti_perm = tuple_to_vector(ti_axes_list[i].cast<py::tuple>());
+        auto tj_perm = tuple_to_vector(tj_axes_list[i].cast<py::tuple>());
+        auto gate_perm = tuple_to_vector(gate_perms_list[i].cast<py::tuple>());
+
+        // Copy/permute to contiguous
+        if (is_identity_order(ti_perm) &&
+            is_row_major_contiguous<std::complex<double>>(ti_info.shape, ti_strides)) {
+            item.ti_data.assign(ti_ptr, ti_ptr + product(ti_info.shape, 0, ti_info.shape.size()));
+        } else {
+            item.ti_data = permute_copy_to_contiguous(ti_ptr, ti_info.shape, ti_strides, ti_perm);
+        }
+        if (is_identity_order(tj_perm) &&
+            is_row_major_contiguous<std::complex<double>>(tj_info.shape, tj_strides)) {
+            item.tj_data.assign(tj_ptr, tj_ptr + product(tj_info.shape, 0, tj_info.shape.size()));
+        } else {
+            item.tj_data = permute_copy_to_contiguous(tj_ptr, tj_info.shape, tj_strides, tj_perm);
+        }
+        if (is_identity_order(gate_perm) &&
+            is_row_major_contiguous<std::complex<double>>(gate_info.shape, gate_strides)) {
+            item.gate_data.assign(gate_ptr, gate_ptr + product(gate_info.shape, 0, gate_info.shape.size()));
+        } else {
+            item.gate_data = permute_copy_to_contiguous(gate_ptr, gate_info.shape, gate_strides, gate_perm);
+        }
+
+        // Compute permuted shapes
+        item.ti_shape.resize(ti_perm.size());
+        item.tj_shape.resize(tj_perm.size());
+        for (std::size_t j = 0; j < ti_perm.size(); ++j)
+            item.ti_shape[j] = ti_info.shape[ti_perm[j]];
+        for (std::size_t j = 0; j < tj_perm.size(); ++j)
+            item.tj_shape[j] = tj_info.shape[tj_perm[j]];
+
+        // Gate output dimensions
+        std::vector<py::ssize_t> gate_shape(gate_perm.size());
+        for (std::size_t j = 0; j < gate_perm.size(); ++j)
+            gate_shape[j] = gate_info.shape[gate_perm[j]];
+        item.do_l = static_cast<std::size_t>(gate_shape[0]);
+        item.do_r = static_cast<std::size_t>(gate_shape[1]);
+
+        // Absorb + target axes
+        item.absorb = absorb_list[i].cast<int>();
+        item.ti_target_axes = tuple_to_vector(ti_target_axes_list[i].cast<py::tuple>());
+        item.tj_target_axes = tuple_to_vector(tj_target_axes_list[i].cast<py::tuple>());
+    }
+
+    // ---- Phase 2: Set BLAS threads = 1, release GIL, parallel execute ----
+    // Save and restore BLAS thread count
+    int saved_blas_threads = 1;
+    #ifdef USE_MKL
+    saved_blas_threads = MKL_Get_Max_Threads();
+    MKL_Set_Num_Threads(1);
+    #endif
+
+    std::vector<BatchGateResult> results(N);
+
+    {
+        py::gil_scoped_release release;
+        #pragma omp parallel for schedule(dynamic, 1) if(num_threads > 1) num_threads(num_threads)
+        for (std::size_t i = 0; i < N; ++i) {
+            results[i] = process_batch_gate_item(
+                work_items[i], cutoff, cutoff_mode, max_bond, renorm
+            );
+        }
+    }
+
+    // Restore BLAS threads
+    #ifdef USE_MKL
+    MKL_Set_Num_Threads(saved_blas_threads);
+    #endif
+
+    // ---- Phase 3: Convert results back to numpy (GIL held) ----
+    py::list out;
+    for (std::size_t i = 0; i < N; ++i) {
+        if (!results[i].valid) {
+            out.append(py::none());
+            continue;
+        }
+
+        auto left_p = permute_copy_from_contiguous(
+            results[i].left_data, results[i].left_shape, work_items[i].ti_target_axes
+        );
+        auto right_p = permute_copy_from_contiguous(
+            results[i].right_data, results[i].right_shape, work_items[i].tj_target_axes
+        );
+        out.append(py::make_tuple(left_p, right_p));
+    }
+    return out;
+}
+
+
 PYBIND11_MODULE(_tensor_cxx, m) {
     m.doc() = "Small C++ helpers for quimb tensor hot paths";
     m.def("axis_map", &axis_map, "Map target labels to source axis positions");
@@ -2012,5 +2308,10 @@ PYBIND11_MODULE(_tensor_cxx, m) {
         "long_range_gate_split_forward",
         &long_range_gate_split_forward,
         "Long-range gate with forward swaps and gate split only"
+    );
+    m.def(
+        "batch_adjacent_gate_split",
+        &batch_adjacent_gate_split,
+        "Batch adjacent gate + split with OpenMP parallelism"
     );
 }

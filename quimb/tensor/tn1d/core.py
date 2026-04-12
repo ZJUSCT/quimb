@@ -3,6 +3,7 @@
 import functools
 import itertools
 import operator
+import os
 from math import log, log2
 from numbers import Integral
 
@@ -46,6 +47,7 @@ from ..tensor_core import (
     oset,
     rand_uuid,
     tags_to_oset,
+    tensor_split,
     tensor_canonize_bond,
     tensor_compress_bond,
 )
@@ -2344,6 +2346,135 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
             info["cur_orthog"] = (j, j)
         return mps
 
+    def _gate_with_auto_swap_forward_block3(
+        self,
+        G,
+        where,
+        info=None,
+        swap_back=True,
+        inplace=False,
+        **compress_opts,
+    ):
+        if swap_back or self.cyclic:
+            return False
+        if os.environ.get("QUIMB_EXPERIMENTAL_FORWARD_BLOCK3", "0") != "1":
+            return False
+
+        i0, j0 = where
+        i, j = sorted((i0, j0))
+        if j != i + 2:
+            return False
+
+        mps = self if inplace else self.copy()
+        tensors = []
+        metas = []
+        for site in range(i, j + 1):
+            T = mps[site]
+            if not isinstance(T.data, np.ndarray):
+                return False
+
+            ix_site = mps.site_ind(site)
+            bond_left = None
+            bond_right = None
+            for ix in T.inds:
+                if ix == ix_site:
+                    continue
+                if site > 0 and ix in mps[site - 1].inds:
+                    bond_left = ix
+                elif site < mps.L - 1 and ix in mps[site + 1].inds:
+                    bond_right = ix
+
+            source_inds = []
+            if bond_left is not None:
+                source_inds.append(bond_left)
+            source_inds.append(ix_site)
+            if bond_right is not None:
+                source_inds.append(bond_right)
+            data = T.data if tuple(source_inds) == T.inds else np.transpose(
+                T.data, axis_map(T.inds, tuple(source_inds))
+            )
+            if bond_left is None:
+                data = data.reshape((1, *data.shape))
+            if bond_right is None:
+                data = data.reshape((*data.shape, 1))
+
+            tensors.append(data)
+            metas.append((T, bond_left, ix_site, bond_right))
+
+        ti, tm, tj = tensors
+        di, dm, dj = ti.shape[1], tm.shape[1], tj.shape[1]
+        if ti.shape[2] != tm.shape[0] or tm.shape[2] != tj.shape[0]:
+            return False
+
+        left = ti.reshape(ti.shape[0] * di, ti.shape[2])
+        mid = tm.reshape(tm.shape[0], dm * tm.shape[2])
+        block = left @ mid
+        block = block.reshape(ti.shape[0], di, dm, tm.shape[2])
+        block = block.reshape(ti.shape[0] * di * dm, tj.shape[0]) @ tj.reshape(
+            tj.shape[0], dj * tj.shape[2]
+        )
+        block = block.reshape(ti.shape[0], di, dm, dj, tj.shape[2])
+        block = np.transpose(block, (0, 1, 3, 2, 4))
+
+        gate_dims = tuple(mps.ind_size(mps.site_ind(site)) for site in where)
+        gate = np.asarray(G)
+        if gate.ndim != 4:
+            gate = gate.reshape(gate_dims * 2)
+        if i0 > j0:
+            gate = np.transpose(gate, (1, 0, 3, 2))
+
+        block = np.tensordot(gate, block, axes=((2, 3), (1, 2)))
+        block = np.transpose(block, (2, 0, 1, 3, 4))
+
+        block_ix = ("_b0", "_pi", "_pj", "_pm", "_b3")
+        Tblock = Tensor(block, inds=block_ix)
+        left_data, rest_data = tensor_split(
+            Tblock,
+            ("_b0", "_pi"),
+            right_inds=("_pj", "_pm", "_b3"),
+            get="arrays",
+            absorb="right",
+            method="auto",
+            max_bond=compress_opts.get("max_bond"),
+            cutoff=compress_opts.get("cutoff", 1e-10),
+            cutoff_mode=compress_opts.get("cutoff_mode", "rsum2"),
+            renorm=compress_opts.get("renorm"),
+        )
+        Trest = Tensor(rest_data, inds=("_b1", "_pj", "_pm", "_b3"))
+        mid_data, right_data = tensor_split(
+            Trest,
+            ("_b1", "_pj"),
+            right_inds=("_pm", "_b3"),
+            get="arrays",
+            absorb="left",
+            method="auto",
+            max_bond=compress_opts.get("max_bond"),
+            cutoff=compress_opts.get("cutoff", 1e-10),
+            cutoff_mode=compress_opts.get("cutoff_mode", "rsum2"),
+            renorm=compress_opts.get("renorm"),
+        )
+
+        arrays = (left_data, mid_data, right_data)
+        for arr, (T, bond_left, ix_site, bond_right) in zip(arrays, metas):
+            data = np.asarray(arr)
+            if bond_left is None:
+                data = data.reshape(data.shape[1:])
+            if bond_right is None:
+                data = data.reshape(data.shape[:-1])
+            source_inds = []
+            if bond_left is not None:
+                source_inds.append(bond_left)
+            source_inds.append(ix_site)
+            if bond_right is not None:
+                source_inds.append(bond_right)
+            if tuple(source_inds) != T.inds:
+                data = np.transpose(data, axis_map(tuple(source_inds), T.inds))
+            T.modify(data=data)
+
+        if info is not None:
+            info["cur_orthog"] = (i + 1, i + 1)
+        return mps
+
     def _gate_with_auto_swap_forward_long_range_kernel(
         self,
         G,
@@ -2729,7 +2860,7 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
                 **compress_opts,
             )
         else:
-            fused = self._gate_with_auto_swap_forward_long_range_kernel(
+            fused = self._gate_with_auto_swap_forward_block3(
                 G,
                 where,
                 info=info,
@@ -2737,6 +2868,15 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
                 inplace=inplace,
                 **compress_opts,
             )
+            if fused is False:
+                fused = self._gate_with_auto_swap_forward_long_range_kernel(
+                    G,
+                    where,
+                    info=info,
+                    swap_back=swap_back,
+                    inplace=inplace,
+                    **compress_opts,
+                )
         if fused is not False:
             return fused
         # move j site adjacent to i site

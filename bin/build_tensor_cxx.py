@@ -69,14 +69,14 @@ if BLAS_BACKEND == "mkl":
 if BLAS_BACKEND == "mkl":
     define_macros = [("USE_MKL", None)]
     include_dirs = [pybind11.get_include(), numpy.get_include(), str(mkl_inc)]
-    extra_compile_args = ["-O3", "-std=c++17"]
-    extra_link_args = [str(mkl_lib)]
+    extra_compile_args = ["-O3", "-std=c++17", "-fopenmp"]
+    extra_link_args = [str(mkl_lib), "-fopenmp"]
 else:
     OPENBLAS_LIB = _find_openblas()
     define_macros = []
     include_dirs = [pybind11.get_include(), numpy.get_include()]
-    extra_compile_args = ["-O3", "-std=c++17"]
-    extra_link_args = [str(OPENBLAS_LIB)]
+    extra_compile_args = ["-O3", "-std=c++17", "-fopenmp"]
+    extra_link_args = [str(OPENBLAS_LIB), "-fopenmp"]
 
 print(f"BLAS backend: {BLAS_BACKEND}")
 print(f"  define_macros: {define_macros}")

@@ -6,6 +6,7 @@ import itertools
 import math
 import numbers
 import operator
+import os
 import re
 import warnings
 
@@ -4754,16 +4755,237 @@ class CircuitMPS(Circuit):
                 f"error~={self.error_estimate():.3g}"
             )
 
+        gates = [parse_to_gate(g) for g in gates]
+
+        # Try layer-based batch processing
+        if os.environ.get("QUIMB_USE_TENSOR_CXX_BATCH") == "1":
+            layers = self._extract_parallel_layers(gates)
+            for layer in layers:
+                if len(layer) <= 1:
+                    for gate in layer:
+                        self._apply_gate(gate, **gate_opts)
+                elif not self._try_apply_layer_batch(layer, **gate_opts):
+                    for gate in layer:
+                        self._apply_gate(gate, **gate_opts)
+                if progbar:
+                    gates.set_description(
+                        f"max_bond={self._psi.max_bond()}, "
+                        f"error~={self.error_estimate():.3g}"
+                    )
+        else:
+            for gate in gates:
+                self._apply_gate(gate, **gate_opts)
+
+                if progbar and (gate.total_qubit_count >= 2):
+                    gates.set_description(
+                        f"max_bond={self._psi.max_bond()}, "
+                        f"error~={self.error_estimate():.3g}"
+                    )
+
+    @staticmethod
+    def _extract_parallel_layers(gates):
+        """Group gates into layers of non-overlapping adjacent 2-qubit + 1-qubit gates.
+
+        Gates that cannot be batched (non-adjacent 2q, 3+q, controlled, special)
+        are placed in solo layers and applied sequentially.
+        """
+        import os
+        layers = []
+        current_layer = []
+        occupied = set()
+
         for gate in gates:
-            gate = parse_to_gate(gate)
+            nq = gate.total_qubit_count
+
+            if nq == 1:
+                # Single-qubit gates never conflict
+                current_layer.append(gate)
+                continue
+
+            if nq != 2:
+                # 3+ qubit: flush and go sequential
+                if current_layer:
+                    layers.append(current_layer)
+                    current_layer = []
+                    occupied = set()
+                layers.append([gate])
+                continue
+
+            # 2-qubit gate: check if adjacent and non-overlapping
+            q = sorted(gate.qubits)
+            if abs(q[0] - q[1]) != 1:
+                # Non-adjacent: needs swap, can't batch
+                if current_layer:
+                    layers.append(current_layer)
+                    current_layer = []
+                    occupied = set()
+                layers.append([gate])
+                continue
+
+            if q[0] in occupied or q[1] in occupied:
+                # Overlaps with existing gate in layer
+                layers.append(current_layer)
+                current_layer = [gate]
+                occupied = set(q)
+                continue
+
+            current_layer.append(gate)
+            occupied.update(q)
+
+        if current_layer:
+            layers.append(current_layer)
+        return layers
+
+    def _try_apply_layer_batch(self, layer, **gate_opts):
+        """Try to apply a layer of gates using the batch C++ path.
+
+        Returns True on success, False on failure (caller should fall back to sequential).
+        """
+        import numpy as np
+        from ._cxx import (
+            batch_adjacent_gate_split,
+            axis_map,
+        )
+
+        mps = self._psi
+
+        # Separate single-qubit and 2-qubit adjacent gates
+        single_q_gates = []
+        two_q_gates = []
+        for gate in layer:
+            if gate.total_qubit_count == 1:
+                single_q_gates.append(gate)
+            else:
+                q = sorted(gate.qubits)
+                if abs(q[0] - q[1]) == 1:
+                    two_q_gates.append(gate)
+                else:
+                    # Can't batch non-adjacent
+                    return False
+
+        if not two_q_gates:
+            # Only single-qubit gates — just apply sequentially
+            for gate in single_q_gates:
+                self._apply_gate(gate, **gate_opts)
+            return True
+
+        # Collect data for 2-qubit gates (replicating _gate_split_direct_ logic)
+        from .tn1d.core import _ABSORB_MAP, _CUTOFF_MODE_MAP
+
+        compress_opts = dict(gate_opts)
+        absorb = compress_opts.pop("absorb", "auto")
+        method = compress_opts.pop("method", "auto")
+        cutoff = compress_opts.pop("cutoff", 1e-10)
+        cutoff_mode = compress_opts.pop("cutoff_mode", "rsum2")
+        max_bond = compress_opts.pop("max_bond", None)
+        renorm = compress_opts.pop("renorm", None)
+
+        # Check compatibility
+        if absorb not in _ABSORB_MAP or absorb is None:
+            return False
+        if method not in ("auto", "svd"):
+            return False
+        if cutoff_mode not in ("abs", "rel", "sum2", "rsum2", "sum1", "rsum1", 1, 2, 3, 4, 5, 6):
+            return False
+
+        ti_list = []
+        tj_list = []
+        gate_list = []
+        ti_axes_list = []
+        tj_axes_list = []
+        gate_perms_list = []
+        left_targets_list = []
+        right_targets_list = []
+        absorb_list = []
+        tensor_pairs = []  # (Tl, Tr) to update later
+
+        for gate in two_q_gates:
+            sl, sr = sorted(gate.qubits)
+            left_site_first = gate.qubits[0] == sl
+
+            Tl = mps[sl]
+            Tr = mps[sr]
+
+            if not isinstance(Tl.data, np.ndarray) or not isinstance(Tr.data, np.ndarray):
+                return False
+
+            try:
+                (bond_ix,) = Tl.bonds(Tr)
+            except ValueError:
+                return False
+
+            ix_l = mps.site_ind(sl)
+            ix_r = mps.site_ind(sr)
+            left_env_inds = tuple(ix for ix in Tl.inds if ix not in (bond_ix, ix_l))
+            right_env_inds = tuple(ix for ix in Tr.inds if ix not in (bond_ix, ix_r))
+
+            ti_perm = (*left_env_inds, ix_l, bond_ix)
+            tj_perm = (bond_ix, ix_r, *right_env_inds)
+
+            ti = Tl.data if Tl.inds == ti_perm else np.transpose(Tl.data, axis_map(Tl.inds, ti_perm))
+            tj = Tr.data if Tr.inds == tj_perm else np.transpose(Tr.data, axis_map(Tr.inds, tj_perm))
+
+            bond_pos = object()
+            left_target_inds = tuple(
+                bond_pos if ix == bond_ix else ix for ix in Tl.inds
+            )
+            right_target_inds = tuple(
+                bond_pos if ix == bond_ix else ix for ix in Tr.inds
+            )
+            left_work_inds = (*left_env_inds, ix_l, bond_pos)
+            right_work_inds = (bond_pos, ix_r, *right_env_inds)
+
+            gate_perm = (0, 1, 2, 3) if left_site_first else (1, 0, 3, 2)
+
+            gate_dims = tuple(mps.ind_size(mps.site_ind(site)) for site in gate.qubits)
+            gate_arr = np.asarray(gate.array)
+            if gate_arr.ndim != 4:
+                gate_arr = gate_arr.reshape(gate_dims * 2)
+
+            # Determine absorb for this gate
+            gate_absorb = _ABSORB_MAP[absorb]
+            if not left_site_first:
+                gate_absorb = -gate_absorb
+
+            ti_list.append(np.ascontiguousarray(ti))
+            tj_list.append(np.ascontiguousarray(tj))
+            gate_list.append(np.ascontiguousarray(gate_arr))
+            ti_axes_list.append(tuple(range(ti.ndim)))
+            tj_axes_list.append(tuple(range(tj.ndim)))
+            gate_perms_list.append(gate_perm)
+            left_targets_list.append(axis_map(left_work_inds, left_target_inds))
+            right_targets_list.append(axis_map(right_work_inds, right_target_inds))
+            absorb_list.append(gate_absorb)
+            tensor_pairs.append((Tl, Tr, ti.shape, tj.shape))
+
+        # Call batch C++ function
+        results = batch_adjacent_gate_split(
+            ti_list, tj_list, gate_list,
+            ti_axes_list, tj_axes_list, gate_perms_list,
+            left_targets_list, right_targets_list,
+            absorb_list,
+            cutoff, _CUTOFF_MODE_MAP[cutoff_mode],
+            -1 if max_bond is None else max_bond,
+            0 if renorm is None else renorm,
+        )
+
+        if results is None:
+            return False
+
+        # Write results back to MPS
+        for i, result in enumerate(results):
+            if result is None:
+                return False
+            left_data, right_data = result
+            Tl, Tr, ti_shape, tj_shape = tensor_pairs[i]
+            Tl.modify(data=left_data)
+            Tr.modify(data=right_data)
+
+        # Apply single-qubit gates sequentially (negligible cost)
+        for gate in single_q_gates:
             self._apply_gate(gate, **gate_opts)
 
-            if progbar and (gate.total_qubit_count >= 2):
-                # these don't change for single qubit gates
-                gates.set_description(
-                    f"max_bond={self._psi.max_bond()}, "
-                    f"error~={self.error_estimate():.3g}"
-                )
+        return True
 
     @property
     def psi(self):
