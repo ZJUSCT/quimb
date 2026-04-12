@@ -156,6 +156,22 @@ static std::vector<std::size_t> row_major_strides(const std::vector<py::ssize_t>
     return strides;
 }
 
+static double tensor_cxx_full_keep_precheck_min_aspect() {
+    static const double value = []() {
+        const char* raw = std::getenv("QUIMB_TENSOR_CXX_FULL_KEEP_PRECHECK_MIN_ASPECT");
+        if (raw == nullptr || raw[0] == '\0') {
+            return 2.0;
+        }
+        char* end = nullptr;
+        auto parsed = std::strtod(raw, &end);
+        if (end == raw) {
+            return 2.0;
+        }
+        return std::max(1.0, parsed);
+    }();
+    return value;
+}
+
 template <typename T>
 static std::vector<T> permute_copy_to_contiguous(
     const T* src,
@@ -327,7 +343,9 @@ static SplitPairResult split_matrix_to_pair_result(
     bool gate_stage = false
 ) {
     const int minmn = std::min(m, n);
-    if (absorb != 0) {
+    const double aspect =
+        static_cast<double>(std::max(m, n)) / static_cast<double>(std::min(m, n));
+    if ((absorb != 0) && (aspect >= tensor_cxx_full_keep_precheck_min_aspect())) {
         std::vector<std::complex<double>> a_vals = a;
         std::vector<double> s_only(minmn);
         std::vector<std::complex<double>> dummy_u(1);
