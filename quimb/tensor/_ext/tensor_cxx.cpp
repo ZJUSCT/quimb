@@ -16,69 +16,66 @@
 namespace py = pybind11;
 using SteadyClock = std::chrono::steady_clock;
 
-extern "C" int scipy_LAPACKE_zgesdd(
-    int matrix_layout,
-    char jobz,
-    int m,
-    int n,
-    std::complex<double>* a,
-    int lda,
+// ---- BLAS/LAPACK backend selection ----
+// When USE_MKL is defined, we call standard LAPACKE_*/cblas_* symbols
+// provided by libmkl_rt.so. Otherwise we call scipy_* symbols provided
+// by scipy's bundled OpenBLAS. Both backends share the same C ABI
+// (int params, std::complex<double> pointers), so we use a single set
+// of extern declarations with a name prefix controlled by macro.
+
+#ifdef USE_MKL
+  #define BLAS_PREFIX(x) x          // MKL: LAPACKE_zgesdd, cblas_zgemm
+#else
+  #define BLAS_PREFIX(x) scipy_##x  // OpenBLAS: scipy_LAPACKE_zgesdd, scipy_cblas_zgemm
+#endif
+
+extern "C" int BLAS_PREFIX(LAPACKE_zgesdd)(
+    int matrix_layout, char jobz, int m, int n,
+    std::complex<double>* a, int lda,
     double* s,
-    std::complex<double>* u,
-    int ldu,
-    std::complex<double>* vt,
-    int ldvt
+    std::complex<double>* u, int ldu,
+    std::complex<double>* vt, int ldvt
 );
-extern "C" int scipy_LAPACKE_zgeqrf(
-    int matrix_layout,
-    int m,
-    int n,
-    std::complex<double>* a,
-    int lda,
+extern "C" int BLAS_PREFIX(LAPACKE_zgeqrf)(
+    int matrix_layout, int m, int n,
+    std::complex<double>* a, int lda,
     std::complex<double>* tau
 );
-extern "C" int scipy_LAPACKE_zungqr(
-    int matrix_layout,
-    int m,
-    int n,
-    int k,
-    std::complex<double>* a,
-    int lda,
+extern "C" int BLAS_PREFIX(LAPACKE_zungqr)(
+    int matrix_layout, int m, int n, int k,
+    std::complex<double>* a, int lda,
     const std::complex<double>* tau
 );
-extern "C" int scipy_LAPACKE_zgelqf(
-    int matrix_layout,
-    int m,
-    int n,
-    std::complex<double>* a,
-    int lda,
+extern "C" int BLAS_PREFIX(LAPACKE_zgelqf)(
+    int matrix_layout, int m, int n,
+    std::complex<double>* a, int lda,
     std::complex<double>* tau
 );
-extern "C" int scipy_LAPACKE_zunglq(
-    int matrix_layout,
-    int m,
-    int n,
-    int k,
-    std::complex<double>* a,
-    int lda,
+extern "C" int BLAS_PREFIX(LAPACKE_zunglq)(
+    int matrix_layout, int m, int n, int k,
+    std::complex<double>* a, int lda,
     const std::complex<double>* tau
 );
-extern "C" void scipy_cblas_zgemm(
-    int order,
-    int transa,
-    int transb,
-    int m,
-    int n,
-    int k,
-    const void* alpha,
-    const void* a,
-    int lda,
-    const void* b,
-    int ldb,
-    const void* beta,
-    void* c,
-    int ldc
+extern "C" void BLAS_PREFIX(cblas_zgemm)(
+    int order, int transa, int transb,
+    int m, int n, int k,
+    const void* alpha, const void* a, int lda,
+    const void* b, int ldb,
+    const void* beta, void* c, int ldc
 );
+
+// Clean up the macro – callers use the prefixed names directly.
+#undef BLAS_PREFIX
+// Redefine as an alias so all call sites (scipy_LAPACKE_zgesdd etc.)
+// continue to compile unchanged regardless of backend.
+#ifdef USE_MKL
+  #define scipy_LAPACKE_zgesdd  LAPACKE_zgesdd
+  #define scipy_LAPACKE_zgeqrf  LAPACKE_zgeqrf
+  #define scipy_LAPACKE_zungqr  LAPACKE_zungqr
+  #define scipy_LAPACKE_zgelqf  LAPACKE_zgelqf
+  #define scipy_LAPACKE_zunglq  LAPACKE_zunglq
+  #define scipy_cblas_zgemm     cblas_zgemm
+#endif
 
 constexpr int LAPACK_ROW_MAJOR = 101;
 constexpr int CBLAS_ROW_MAJOR = 101;

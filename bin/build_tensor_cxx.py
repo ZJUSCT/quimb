@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from pathlib import Path
+import os
 import sysconfig
 
 from setuptools import Extension, setup
@@ -25,16 +26,71 @@ def _find_openblas():
     raise RuntimeError("Could not locate scipy-openblas shared library.")
 
 
-OPENBLAS_LIB = _find_openblas()
+# ---- Backend selection: MKL or OpenBLAS ----
+# Set environment variable BLAS_BACKEND=mkl to use Intel MKL.
+# Requires MKL to be available on the system (detected via MKL_ROOT
+# or common spack/conda paths).
+def _find_mkl():
+    """Try to find MKL installation."""
+    # Check MKL_ROOT env var first
+    mkl_root = os.environ.get("MKL_ROOT")
+    if mkl_root:
+        mkl_root = Path(mkl_root)
+        rt = mkl_root / "lib" / "libmkl_rt.so"
+        inc = mkl_root / "include" / "mkl.h"
+        if rt.exists() and inc.exists():
+            return rt, inc.parent
+
+    # Check common spack paths
+    import glob
+    for pattern in [
+        "/home/*/spack/opt/spack/linux-*/intel-oneapi-mkl-*/mkl/*/lib/libmkl_rt.so",
+    ]:
+        matches = sorted(glob.glob(pattern))
+        for mkl_rt in matches:
+            mkl_rt = Path(mkl_rt)
+            mkl_inc = mkl_rt.parent.parent / "include"
+            if mkl_inc.joinpath("mkl.h").exists():
+                return mkl_rt, mkl_inc
+
+    return None, None
+
+
+BLAS_BACKEND = os.environ.get("BLAS_BACKEND", "openblas").lower()
+
+if BLAS_BACKEND == "mkl":
+    mkl_lib, mkl_inc = _find_mkl()
+    if mkl_lib is None:
+        print("WARNING: BLAS_BACKEND=mkl but MKL not found, falling back to OpenBLAS")
+        BLAS_BACKEND = "openblas"
+    else:
+        print(f"Using MKL: lib={mkl_lib}, include={mkl_inc}")
+
+if BLAS_BACKEND == "mkl":
+    define_macros = [("USE_MKL", None)]
+    include_dirs = [pybind11.get_include(), numpy.get_include(), str(mkl_inc)]
+    extra_compile_args = ["-O3", "-std=c++17"]
+    extra_link_args = [str(mkl_lib)]
+else:
+    OPENBLAS_LIB = _find_openblas()
+    define_macros = []
+    include_dirs = [pybind11.get_include(), numpy.get_include()]
+    extra_compile_args = ["-O3", "-std=c++17"]
+    extra_link_args = [str(OPENBLAS_LIB)]
+
+print(f"BLAS backend: {BLAS_BACKEND}")
+print(f"  define_macros: {define_macros}")
+print(f"  extra_link_args: {extra_link_args}")
 
 ext_modules = [
     Extension(
         "quimb.tensor._tensor_cxx",
         [str(SRC)],
-        include_dirs=[pybind11.get_include(), numpy.get_include()],
+        include_dirs=include_dirs,
         language="c++",
-        extra_compile_args=["-O3", "-std=c++17"],
-        extra_link_args=[str(OPENBLAS_LIB)],
+        define_macros=define_macros,
+        extra_compile_args=extra_compile_args,
+        extra_link_args=extra_link_args,
     )
 ]
 
