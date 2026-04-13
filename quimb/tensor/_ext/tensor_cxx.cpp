@@ -1439,8 +1439,45 @@ py::list run_mps_gates(
     }
 
     // Phase 2: Process gates (release GIL for computation)
-    py::object none = py::none();
-    {
+    // Check if all gates are pairwise independent (no overlapping sites)
+    bool all_independent = true;
+    if (n_gates > 1) {
+        for (std::size_t g = 0; g < n_gates && all_independent; ++g) {
+            for (std::size_t h = g + 1; h < n_gates && all_independent; ++h) {
+                auto [si, sj] = sites[g];
+                auto [sh, sk] = sites[h];
+                if (si == sh || si == sk || sj == sh || sj == sk) {
+                    all_independent = false;
+                }
+            }
+        }
+    }
+
+    if (all_independent && n_gates > 1) {
+        // Parallel execution: each gate touches disjoint sites
+        // Reduce BLAS threads to 1 to avoid oversubscription with OMP
+        int saved_blas_threads = 1;
+        #if USE_MKL_THREADS
+        saved_blas_threads = MKL_Get_Max_Threads();
+        MKL_Set_Num_Threads(1);
+        #endif
+        {
+            py::gil_scoped_release release;
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (std::size_t g = 0; g < n_gates; ++g) {
+                auto [si, sj] = sites[g];
+                adjacent_gate_split_core(
+                    chain[si], chain[sj],
+                    gates[g].data(),
+                    absorb, cutoff, cutoff_mode, max_bond, renorm
+                );
+            }
+        }
+        #if USE_MKL_THREADS
+        MKL_Set_Num_Threads(saved_blas_threads);
+        #endif
+    } else {
+        // Sequential: gates have overlapping sites, must process in order
         py::gil_scoped_release release;
         for (std::size_t g = 0; g < n_gates; ++g) {
             auto [si, sj] = sites[g];
