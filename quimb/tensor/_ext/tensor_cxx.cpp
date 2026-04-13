@@ -1251,6 +1251,216 @@ struct AdjGateTiming {
 };
 static AdjGateTiming g_adj_timing;
 
+// --- MPS tensor structure for run_mps_gates ---
+struct MPSTensor {
+    std::vector<std::complex<double>> data;
+    std::vector<py::ssize_t> shape;  // layout: middle=(left_bond,phys,right_bond),
+                                     // left_end=(phys,right_bond), right_end=(left_bond,phys)
+    std::size_t size() const { return data.size(); }
+};
+
+// Core computation: adjacent gate split on raw C++ data.
+// Input tensors must be in standard layout:
+//   left:  (left_env, di, bond)       — row-major
+//   right: (bond, dj, right_env)      — row-major
+// Output tensors are updated in-place with layout:
+//   left:  (left_env, do_l, keep)     — row-major
+//   right: (keep, do_r, right_env)    — row-major
+static void adjacent_gate_split_core(
+    MPSTensor& left,
+    MPSTensor& right,
+    const std::complex<double>* gate_data,  // (do_l, do_r, di, dj) row-major
+    int absorb,
+    double cutoff,
+    int cutoff_mode,
+    int max_bond,
+    int renorm
+) {
+    const std::size_t left_ndim = left.shape.size();
+    const std::size_t right_ndim = right.shape.size();
+    const std::size_t left_env = (left_ndim == 3)
+        ? static_cast<std::size_t>(left.shape[0]) : 1;
+    const std::size_t di = static_cast<std::size_t>(
+        left.shape[left_ndim - 2]);
+    const std::size_t bond = static_cast<std::size_t>(
+        left.shape[left_ndim - 1]);
+    const std::size_t dj = static_cast<std::size_t>(
+        right.shape[1]);
+    const std::size_t right_env = (right_ndim == 3)
+        ? static_cast<std::size_t>(right.shape[2]) : 1;
+    const std::size_t do_l = di;  // physical dims match for standard gates
+    const std::size_t do_r = dj;
+
+    // Step 1: Contract left @ right → temp (left_env, di, dj, right_env)
+    std::vector<std::complex<double>> temp(left_env * di * dj * right_env);
+    {
+        const std::complex<double> alpha = 1.0, beta = 0.0;
+        scipy_cblas_zgemm(
+            CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
+            static_cast<int>(left_env * di),
+            static_cast<int>(dj * right_env),
+            static_cast<int>(bond),
+            &alpha,
+            const_cast<std::complex<double>*>(left.data.data()),
+            static_cast<int>(bond),
+            const_cast<std::complex<double>*>(right.data.data()),
+            static_cast<int>(dj * right_env),
+            &beta,
+            temp.data(),
+            static_cast<int>(dj * right_env)
+        );
+    }
+
+    // Step 2: Apply gate → SVD input matrix (rows, cols)
+    const std::size_t rows = left_env * do_l;
+    const std::size_t cols = do_r * right_env;
+    std::vector<std::complex<double>> a(rows * cols);
+    for (std::size_t l = 0; l < left_env; ++l) {
+        for (std::size_t r = 0; r < right_env; ++r) {
+            for (std::size_t ol = 0; ol < do_l; ++ol) {
+                const std::size_t row = l * do_l + ol;
+                for (std::size_t oor = 0; oor < do_r; ++oor) {
+                    const std::size_t col = oor * right_env + r;
+                    std::complex<double> acc = 0.0;
+                    for (std::size_t il = 0; il < di; ++il) {
+                        for (std::size_t ir = 0; ir < dj; ++ir) {
+                            const std::size_t gate_offset =
+                                ((ol * do_r + oor) * di + il) * dj + ir;
+                            const std::size_t temp_offset =
+                                ((l * di + il) * dj + ir) * right_env + r;
+                            acc += gate_data[gate_offset] * temp[temp_offset];
+                        }
+                    }
+                    a[row * cols + col] = acc;
+                }
+            }
+        }
+    }
+
+    // Step 3: SVD
+    const int m = static_cast<int>(rows);
+    const int n = static_cast<int>(cols);
+    const int minmn = std::min(m, n);
+    std::vector<double> s(minmn);
+    std::vector<std::complex<double>> u(rows * minmn);
+    std::vector<std::complex<double>> vh(minmn * cols);
+    const int info = scipy_LAPACKE_zgesdd(
+        LAPACK_ROW_MAJOR, 'S', m, n, a.data(), n,
+        s.data(), u.data(), minmn, vh.data(), n
+    );
+    if (info != 0) {
+        throw std::runtime_error("zgesdd failed in adjacent_gate_split_core, info="
+                                 + std::to_string(info));
+    }
+
+    // Step 4: Truncate
+    const std::size_t keep = choose_keep(s, cutoff, cutoff_mode, max_bond);
+    svd_profile_record(m, n, static_cast<int>(keep), minmn, max_bond);
+
+    double old_norm = 0.0, new_norm = 0.0;
+    if (renorm != 0) {
+        for (double v : s) old_norm += std::pow(v, renorm);
+        for (std::size_t i = 0; i < keep; ++i) new_norm += std::pow(s[i], renorm);
+    }
+    const double scale = (renorm != 0 && new_norm > 0.0)
+        ? std::pow(old_norm / new_norm, 1.0 / renorm) : 1.0;
+
+    // Step 5: Build output tensors with absorb factors
+    // Left output: (left_env, do_l, keep) row-major
+    left.data.assign(left_env * do_l * keep, 0.0);
+    left.shape.clear();
+    if (left_ndim == 3) left.shape = {left_env, do_l, keep};
+    else left.shape = {do_l, keep};
+    for (std::size_t k = 0; k < keep; ++k) {
+        const double fl = (absorb == 0) ? std::sqrt(s[k] * scale) :
+                          (absorb == -1) ? s[k] * scale : 1.0;
+        const std::complex<double> f(fl);
+        for (std::size_t r = 0; r < rows; ++r) {
+            left.data[r * keep + k] = u[r * minmn + k] * f;
+        }
+    }
+
+    // Right output: (keep, do_r, right_env) row-major
+    right.data.assign(keep * do_r * right_env, 0.0);
+    right.shape.clear();
+    if (right_ndim == 3) right.shape = {keep, do_r, right_env};
+    else right.shape = {keep, do_r};
+    for (std::size_t k = 0; k < keep; ++k) {
+        const double fr = (absorb == 0) ? std::sqrt(s[k] * scale) :
+                          (absorb == 1) ? s[k] * scale : 1.0;
+        const std::complex<double> f(fr);
+        for (std::size_t c = 0; c < cols; ++c) {
+            right.data[k * cols + c] = vh[k * cols + c] * f;
+        }
+    }
+}
+
+// --- run_mps_gates: process all adjacent gates in C++ ---
+// Input:  tensor_chain = [t0, ..., tN-1] numpy arrays (standard MPS layout)
+//         gate_matrices = list of gate numpy arrays (do_l, do_r, di, dj)
+//         gate_sites = list of [i, j] pairs (i and j must be adjacent)
+//         absorb, cutoff, cutoff_mode, max_bond, renorm = SVD params
+// Output: updated tensor_chain as list of numpy arrays
+py::list run_mps_gates(
+    py::list tensor_chain,
+    py::list gate_matrices,
+    py::list gate_sites,
+    int absorb,
+    double cutoff,
+    int cutoff_mode,
+    int max_bond,
+    int renorm
+) {
+    // Phase 1: Extract all data (GIL held)
+    const std::size_t n_sites = py::len(tensor_chain);
+    const std::size_t n_gates = py::len(gate_matrices);
+    std::vector<MPSTensor> chain(n_sites);
+    for (std::size_t i = 0; i < n_sites; ++i) {
+        auto info = tensor_chain[i].cast<py::array>().request();
+        auto* ptr = static_cast<std::complex<double>*>(info.ptr);
+        chain[i].shape.assign(info.shape.begin(), info.shape.end());
+        std::size_t total = 1;
+        for (auto d : info.shape) total *= d;
+        chain[i].data.assign(ptr, ptr + total);
+    }
+    std::vector<std::vector<std::complex<double>>> gates(n_gates);
+    for (std::size_t g = 0; g < n_gates; ++g) {
+        auto info = gate_matrices[g].cast<py::array>().request();
+        auto* ptr = static_cast<std::complex<double>*>(info.ptr);
+        std::size_t total = 1;
+        for (std::size_t d = 0; d < (std::size_t)info.ndim; ++d)
+            total *= info.shape[d];
+        gates[g].assign(ptr, ptr + total);
+    }
+    std::vector<std::pair<std::size_t, std::size_t>> sites(n_gates);
+    for (std::size_t g = 0; g < n_gates; ++g) {
+        auto t = gate_sites[g].cast<py::tuple>();
+        sites[g] = {py::cast<std::size_t>(t[0]), py::cast<std::size_t>(t[1])};
+    }
+
+    // Phase 2: Process gates (release GIL for computation)
+    py::object none = py::none();
+    {
+        py::gil_scoped_release release;
+        for (std::size_t g = 0; g < n_gates; ++g) {
+            auto [si, sj] = sites[g];
+            adjacent_gate_split_core(
+                chain[si], chain[sj],
+                gates[g].data(),
+                absorb, cutoff, cutoff_mode, max_bond, renorm
+            );
+        }
+    }
+
+    // Phase 3: Convert back to numpy (GIL held)
+    py::list result;
+    for (std::size_t i = 0; i < n_sites; ++i) {
+        result.append(py::array_t<std::complex<double>>(
+            chain[i].shape, chain[i].data.data()));
+    }
+    return result;
+}
+
 py::tuple adjacent_gate_split(
     py::array ti_obj,
     py::array tj_obj,
@@ -2549,6 +2759,11 @@ PYBIND11_MODULE(_tensor_cxx, m) {
         "adjacent_gate_split",
         &adjacent_gate_split,
         "Adjacent gate + split kernel for quimb MPS hot path"
+    );
+    m.def(
+        "run_mps_gates",
+        &run_mps_gates,
+        "Process all adjacent MPS gates in C++, eliminating Python overhead"
     );
     m.def(
         "long_range_gate_split",

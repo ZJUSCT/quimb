@@ -54,6 +54,7 @@ try:
     )
     from ._tensor_cxx import matrix_svd_split as _matrix_svd_split_cxx
     from ._tensor_cxx import batch_adjacent_gate_split as _batch_gate_split_cxx
+    from ._tensor_cxx import run_mps_gates as _run_mps_gates_cxx
 except ImportError:  # pragma: no cover - optional extension
     _axis_map_cxx = None
     _adjacent_gate_split_cxx = None
@@ -62,6 +63,7 @@ except ImportError:  # pragma: no cover - optional extension
     _long_range_gate_split_forward_cxx = None
     _matrix_svd_split_cxx = None
     _batch_gate_split_cxx = None
+    _run_mps_gates_cxx = None
 
 
 def axis_map(source, target):
@@ -228,6 +230,34 @@ def batch_adjacent_gate_split(
             absorb_list,
             cutoff, cutoff_mode, max_bond, renorm,
             num_threads,
+        )
+    except Exception:
+        return None
+
+
+def run_mps_gates(tensor_chain, gate_matrices, gate_sites,
+                  absorb, cutoff, cutoff_mode, max_bond, renorm):
+    """Process all adjacent MPS gates in C++.
+
+    Args:
+        tensor_chain: list of numpy arrays (MPS tensors in standard layout)
+        gate_matrices: list of gate numpy arrays (do_l, do_r, di, dj)
+        gate_sites: list of (i, j) pairs (adjacent sites)
+        absorb, cutoff, cutoff_mode, max_bond, renorm: SVD params
+
+    Returns:
+        list of updated numpy arrays, or None if unavailable.
+    """
+    if (
+        _run_mps_gates_cxx is None
+        or os.environ.get("QUIMB_USE_TENSOR_CXX") != "1"
+        or os.environ.get("QUIMB_USE_TENSOR_CXX_RUN_MPS") != "1"
+    ):
+        return None
+    try:
+        return _run_mps_gates_cxx(
+            tensor_chain, gate_matrices, gate_sites,
+            absorb, cutoff, cutoff_mode, max_bond, renorm,
         )
     except Exception:
         return None

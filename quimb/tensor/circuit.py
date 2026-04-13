@@ -4752,10 +4752,15 @@ class CircuitMPS(Circuit):
             gates = _progbar(gates, total=len(gates))
             gates.set_description(
                 f"max_bond={self._psi.max_bond()}, "
-                f"error~={self.error_estimate():.3g}"
+                f"error~={self._psi.error_estimate():.3g}"
             )
 
         gates = [parse_to_gate(g) for g in gates]
+
+        # Try fast C++ path: process all adjacent gates in one call
+        if os.environ.get("QUIMB_USE_TENSOR_CXX_RUN_MPS") == "1":
+            if self._try_apply_gates_cxx(gates, **gate_opts):
+                return
 
         # Try layer-based batch processing
         if os.environ.get("QUIMB_USE_TENSOR_CXX_BATCH") == "1":
@@ -4781,6 +4786,119 @@ class CircuitMPS(Circuit):
                         f"max_bond={self._psi.max_bond()}, "
                         f"error~={self.error_estimate():.3g}"
                     )
+
+    def _try_apply_gates_cxx(self, gates, **gate_opts):
+        """Process gates in order, using C++ run_mps_gates for consecutive
+        runs of adjacent 2-qubit gates.
+
+        Falls back to Python if any gate is non-adjacent or the C++ call fails.
+        Returns True if all gates were processed, False otherwise.
+        """
+        import numpy as np
+        from ..tensor._cxx import run_mps_gates as _run_mps_gates
+
+        mps = self._psi
+        L = mps.L
+
+        # Phase 1: Check all gates are processable and pre-extract matrices
+        classified = []  # list of ('single', gate) or ('adj', G_matrix, i, j)
+        for gate in gates:
+            nq = gate.total_qubit_count
+            if nq == 1:
+                classified.append(('single', gate))
+                continue
+            if nq != 2:
+                return False  # can't handle 3+ qubit gates
+            qubits = gate.qubits
+            i, j = qubits
+            if abs(i - j) != 1:
+                return False  # can't handle non-adjacent gates
+            G = gate.array
+            if G is None:
+                return False
+            G = np.asarray(G, dtype=complex)
+            if G.shape != (4, 4):
+                G = G.reshape(2, 2, 2, 2)
+            else:
+                if i > j:
+                    G = G.reshape(2, 2, 2, 2).transpose(1, 0, 3, 2)
+                else:
+                    G = G.reshape(2, 2, 2, 2)
+            classified.append(('adj', G, min(i, j), max(i, j)))
+
+        if not any(c[0] == 'adj' for c in classified):
+            return False  # no adjacent 2-qubit gates, let Python handle
+
+        # Get compression options
+        absorb = gate_opts.get("absorb", "auto")
+        cutoff = gate_opts.get("cutoff", 1e-10)
+        cutoff_mode = gate_opts.get("cutoff_mode", "rsum2")
+        max_bond = gate_opts.get("max_bond", None)
+        renorm = gate_opts.get("renorm", None)
+
+        _ABSORB_MAP = {"left": -1, "both": 0, "right": 1, "auto": 1}
+        _CUTOFF_MODE_MAP = {"abs": 1, "rel": 2, "sum2": 3, "rsum2": 4}
+        absorb_int = _ABSORB_MAP.get(absorb, 1)
+        cutoff_mode_int = _CUTOFF_MODE_MAP.get(cutoff_mode, 4)
+        max_bond_int = -1 if max_bond is None else max_bond
+        renorm_int = 0 if renorm is None else renorm
+
+        # Helper: extract MPS tensor chain with layout conversion
+        def extract_chain():
+            chain = []
+            ndims = []
+            for site in range(L):
+                T = mps[site]
+                arr = np.ascontiguousarray(T.data)
+                ndim = arr.ndim
+                ndims.append(ndim)
+                if ndim == 3:
+                    arr = np.ascontiguousarray(arr.transpose(0, 2, 1))
+                elif ndim == 2 and site == 0:
+                    arr = np.ascontiguousarray(arr.transpose(1, 0))
+                chain.append(arr)
+            return chain, ndims
+
+        # Helper: write C++ results back to MPS
+        def write_back(result, site_ndims):
+            for site in range(L):
+                arr = np.asarray(result[site])
+                ndim = site_ndims[site]
+                if ndim == 3:
+                    arr = np.ascontiguousarray(arr.transpose(0, 2, 1))
+                elif ndim == 2 and site == 0:
+                    arr = np.ascontiguousarray(arr.transpose(1, 0))
+                mps[site].modify(data=arr)
+
+        # Phase 2: Process gates in order
+        idx = 0
+        while idx < len(classified):
+            entry = classified[idx]
+            if entry[0] == 'single':
+                self._apply_gate(entry[1], **gate_opts)
+                idx += 1
+                continue
+
+            # Collect consecutive adjacent gates
+            pending_adj = []
+            while idx < len(classified) and classified[idx][0] == 'adj':
+                _, G, si, sj = classified[idx]
+                pending_adj.append((G, si, sj))
+                idx += 1
+
+            if pending_adj:
+                tensor_chain, site_ndims = extract_chain()
+                gate_matrices = [g[0] for g in pending_adj]
+                gate_sites = [(g[1], g[2]) for g in pending_adj]
+                result = _run_mps_gates(
+                    tensor_chain, gate_matrices, gate_sites,
+                    absorb_int, cutoff, cutoff_mode_int, max_bond_int, renorm_int,
+                )
+                if result is None:
+                    return False
+                write_back(result, site_ndims)
+
+        return True
 
     @staticmethod
     def _extract_parallel_layers(gates):
