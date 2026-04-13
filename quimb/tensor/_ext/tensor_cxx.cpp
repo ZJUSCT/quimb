@@ -1312,26 +1312,58 @@ static void adjacent_gate_split_core(
     }
 
     // Step 2: Apply gate → SVD input matrix (rows, cols)
+    // Replace 6-loop with two zgemm calls for much better performance.
+    //
+    // Computation: a[ol,oor,l,r] = sum_{il,ir} gate[ol,oor,il,ir] * temp[l,il,ir,r]
+    //
+    // Strategy: Reshape gate to (do_l*do_r, di*dj) = G
+    //           Reshape temp to (di*dj, left_env*right_env) = T
+    //           Then a_flat = G @ T gives (do_l*do_r, left_env*right_env)
+    //           Reshape + transpose to get (left_env*do_l, do_r*right_env)
     const std::size_t rows = left_env * do_l;
     const std::size_t cols = do_r * right_env;
+
+    // G: (do_l*do_r, di*dj) — gate reshaped, row-major
+    // temp layout is (left_env, di, dj, right_env) row-major, so as matrix:
+    //   T: (di*dj, left_env*right_env) row-major
+    // a_interim: (do_l*do_r, left_env*right_env) row-major
+    // Then we need a: (left_env*do_l, do_r*right_env)
+    //   which is a transpose of (do_l*do_r, left_env*right_env) with block transpose
+
+    const std::size_t G_m = do_l * do_r;
+    const std::size_t G_n = di * dj;
+    const std::size_t T_m = di * dj;
+    const std::size_t T_n = left_env * right_env;
+
+    // First zgemm: a_interim = G @ T  (G_m × T_n)
+    std::vector<std::complex<double>> a_interim(G_m * T_n);
+    {
+        const std::complex<double> alpha = 1.0, beta = 0.0;
+        scipy_cblas_zgemm(
+            CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
+            static_cast<int>(G_m), static_cast<int>(T_n), static_cast<int>(G_n),
+            &alpha,
+            gate_data, static_cast<int>(G_n),    // gate row stride = di*dj
+            temp.data(), static_cast<int>(T_n),   // temp row stride = left_env*right_env
+            &beta,
+            a_interim.data(), static_cast<int>(T_n)  // output row stride
+        );
+    }
+
+    // Now a_interim is (do_l*do_r, left_env*right_env) = (do_l, do_r, left_env, right_env)
+    // We need a as (left_env, do_l, do_r, right_env) → reshape to (left_env*do_l, do_r*right_env)
+    // This is a block transpose: swap the (do_r, left_env) axes
+    // a_interim[s1] where s1 = (ol*do_r + oor) * (left_env*right_env) + (l*right_env + r)
+    // a[s2]        where s2 = (l*do_l + ol) * (do_r*right_env) + (oor*right_env + r)
+    // So we need a(l,ol,oor,r) = a_interim(ol,oor,l,r)
     std::vector<std::complex<double>> a(rows * cols);
     for (std::size_t l = 0; l < left_env; ++l) {
-        for (std::size_t r = 0; r < right_env; ++r) {
-            for (std::size_t ol = 0; ol < do_l; ++ol) {
-                const std::size_t row = l * do_l + ol;
-                for (std::size_t oor = 0; oor < do_r; ++oor) {
-                    const std::size_t col = oor * right_env + r;
-                    std::complex<double> acc = 0.0;
-                    for (std::size_t il = 0; il < di; ++il) {
-                        for (std::size_t ir = 0; ir < dj; ++ir) {
-                            const std::size_t gate_offset =
-                                ((ol * do_r + oor) * di + il) * dj + ir;
-                            const std::size_t temp_offset =
-                                ((l * di + il) * dj + ir) * right_env + r;
-                            acc += gate_data[gate_offset] * temp[temp_offset];
-                        }
-                    }
-                    a[row * cols + col] = acc;
+        for (std::size_t ol = 0; ol < do_l; ++ol) {
+            for (std::size_t oor = 0; oor < do_r; ++oor) {
+                const std::size_t src_base = (ol * do_r + oor) * T_n + l * right_env;
+                const std::size_t dst_base = (l * do_l + ol) * cols + oor * right_env;
+                for (std::size_t r = 0; r < right_env; ++r) {
+                    a[dst_base + r] = a_interim[src_base + r];
                 }
             }
         }
