@@ -70,6 +70,118 @@ using SteadyClock = std::chrono::steady_clock;
   #define scipy_LAPACKE_zunglq  LAPACKE_zunglq
   #define USE_MKL_THREADS 0
 
+  // Fortran LAPACK interface (column-major native).
+  // Used by the column-major path to bypass LAPACKE's ROW_MAJOR overhead.
+  // libflame exports both LAPACKE and Fortran symbols.
+  extern "C" void zgesdd_(
+      char* jobz, int* m, int* n,
+      std::complex<double>* a, int* lda,
+      double* s,
+      std::complex<double>* u, int* ldu,
+      std::complex<double>* vt, int* ldvt,
+      std::complex<double>* work, int* lwork,
+      double* rwork, int* iwork, int* info);
+  extern "C" void zgeqrf_(
+      int* m, int* n,
+      std::complex<double>* a, int* lda,
+      std::complex<double>* tau,
+      std::complex<double>* work, int* lwork, int* info);
+  extern "C" void zungqr_(
+      int* m, int* n, int* k,
+      std::complex<double>* a, int* lda,
+      const std::complex<double>* tau,
+      std::complex<double>* work, int* lwork, int* info);
+  extern "C" void zgelqf_(
+      int* m, int* n,
+      std::complex<double>* a, int* lda,
+      std::complex<double>* tau,
+      std::complex<double>* work, int* lwork, int* info);
+  extern "C" void zunglq_(
+      int* m, int* n, int* k,
+      std::complex<double>* a, int* lda,
+      const std::complex<double>* tau,
+      std::complex<double>* work, int* lwork, int* info);
+
+  // Wrappers that handle workspace query/allocation for Fortran LAPACK
+  static int fortran_zgesdd(char jobz, int m, int n,
+      std::complex<double>* a, int lda,
+      double* s,
+      std::complex<double>* u, int ldu,
+      std::complex<double>* vt, int ldvt) {
+      int minmn = std::min(m, n);
+      std::vector<std::complex<double>> work(1);
+      std::vector<double> rwork;
+      std::vector<int> iwork;
+      int info = 0;
+      int lwork = -1;
+      // Workspace query
+      zgesdd_(&jobz, &m, &n, a, &lda, s, u, &ldu, vt, &ldvt, work.data(), &lwork, rwork.data(), iwork.data(), &info);
+      if (info != 0) return info;
+      lwork = static_cast<int>(std::real(work[0]));
+      work.resize(static_cast<std::size_t>(lwork));
+      int lrwork = (jobz == 'N') ? 7 : 5 * minmn * minmn + 5 * minmn;
+      rwork.resize(static_cast<std::size_t>(lrwork));
+      iwork.resize(static_cast<std::size_t>(8 * minmn));
+      zgesdd_(&jobz, &m, &n, a, &lda, s, u, &ldu, vt, &ldvt, work.data(), &lwork, rwork.data(), iwork.data(), &info);
+      return info;
+  }
+
+  static int fortran_zgeqrf(int m, int n,
+      std::complex<double>* a, int lda,
+      std::complex<double>* tau) {
+      std::vector<std::complex<double>> work(1);
+      int info = 0;
+      int lwork = -1;
+      zgeqrf_(&m, &n, a, &lda, tau, work.data(), &lwork, &info);
+      if (info != 0) return info;
+      lwork = static_cast<int>(std::real(work[0]));
+      work.resize(static_cast<std::size_t>(lwork));
+      zgeqrf_(&m, &n, a, &lda, tau, work.data(), &lwork, &info);
+      return info;
+  }
+
+  static int fortran_zungqr(int m, int n, int k,
+      std::complex<double>* a, int lda,
+      const std::complex<double>* tau) {
+      std::vector<std::complex<double>> work(1);
+      int info = 0;
+      int lwork = -1;
+      zungqr_(&m, &n, &k, a, &lda, tau, work.data(), &lwork, &info);
+      if (info != 0) return info;
+      lwork = static_cast<int>(std::real(work[0]));
+      work.resize(static_cast<std::size_t>(lwork));
+      zungqr_(&m, &n, &k, a, &lda, tau, work.data(), &lwork, &info);
+      return info;
+  }
+
+  static int fortran_zgelqf(int m, int n,
+      std::complex<double>* a, int lda,
+      std::complex<double>* tau) {
+      std::vector<std::complex<double>> work(1);
+      int info = 0;
+      int lwork = -1;
+      zgelqf_(&m, &n, a, &lda, tau, work.data(), &lwork, &info);
+      if (info != 0) return info;
+      lwork = static_cast<int>(std::real(work[0]));
+      work.resize(static_cast<std::size_t>(lwork));
+      zgelqf_(&m, &n, a, &lda, tau, work.data(), &lwork, &info);
+      return info;
+  }
+
+  static int fortran_zunglq(int m, int n, int k,
+      std::complex<double>* a, int lda,
+      const std::complex<double>* tau) {
+      std::vector<std::complex<double>> work(1);
+      int info = 0;
+      int lwork = -1;
+      zunglq_(&m, &n, &k, a, &lda, tau, work.data(), &lwork, &info);
+      if (info != 0) return info;
+      lwork = static_cast<int>(std::real(work[0]));
+      work.resize(static_cast<std::size_t>(lwork));
+      zunglq_(&m, &n, &k, a, &lda, tau, work.data(), &lwork, &info);
+      return info;
+  }
+
 #elif defined(USE_MKL)
   #define BLAS_PREFIX(x) x          // MKL/AOCL: LAPACKE_zgesdd, cblas_zgemm
   #ifndef USE_MKL_THREADS
@@ -164,8 +276,39 @@ using SteadyClock = std::chrono::steady_clock;
 #endif
 
 constexpr int LAPACK_ROW_MAJOR = 101;
+constexpr int LAPACK_COL_MAJOR = 102;
 constexpr int CBLAS_ROW_MAJOR = 101;
+constexpr int CBLAS_COL_MAJOR = 102;
 constexpr int CBLAS_NO_TRANS = 111;
+constexpr int CBLAS_TRANS = 112;
+
+// ---- Column-major transpose helpers ----
+// Eliminates LAPACKE_ROW_MAJOR internal transpose overhead by working
+// in column-major natively with LAPACKE_COL_MAJOR.
+
+static void transpose_rm_to_cm(
+    const std::complex<double>* src, int m, int n,
+    std::complex<double>* dst) {
+    // src: m×n row-major, src[i*n + j]
+    // dst: m×n col-major, dst[j*m + i]
+    for (int i = 0; i < m; ++i) {
+        for (int j = 0; j < n; ++j) {
+            dst[j * m + i] = src[i * n + j];
+        }
+    }
+}
+
+static void transpose_cm_to_rm(
+    const std::complex<double>* src, int m, int n,
+    std::complex<double>* dst) {
+    // src: m×n col-major, src[j*m + i]
+    // dst: m×n row-major, dst[i*n + j]
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < m; ++i) {
+            dst[i * n + j] = src[j * m + i];
+        }
+    }
+}
 
 // MKL thread control (forward declarations for USE_MKL_THREADS path)
 #if USE_MKL_THREADS
@@ -516,6 +659,14 @@ static SplitPairResult split_matrix_to_pair_result(
     const double aspect =
         static_cast<double>(std::max(m, n)) / static_cast<double>(std::min(m, n));
 
+    // --- Column-major conversion (one-time cost) ---
+    // Transpose input from row-major to column-major for LAPACKE_COL_MAJOR.
+    // This eliminates the internal malloc+transpose that LAPACKE_ROW_MAJOR does
+    // for every LAPACK call. All LAPACK calls below use COL_MAJOR on a_col.
+    const auto mn_size = static_cast<std::size_t>(m) * static_cast<std::size_t>(n);
+    std::vector<std::complex<double>> a_col(mn_size);
+    transpose_rm_to_cm(a.data(), m, n, a_col.data());
+
     // force_qr_lq: skip both precheck and SVD, use QR/LQ directly.
     // This is correct when absorb != 0 and no truncation is needed.
     if (force_qr_lq && absorb != 0) {
@@ -525,94 +676,88 @@ static SplitPairResult split_matrix_to_pair_result(
         out.right_shape = {static_cast<py::ssize_t>(minmn)};
         out.right_shape.insert(out.right_shape.end(), right_shape.begin(), right_shape.end());
 
+        std::vector<std::complex<double>> tau(minmn);
+        std::vector<std::complex<double>> fact_col = a_col;
+
         if (absorb == -1) {
-            // LQ decomposition: M = L * Q
-            std::vector<std::complex<double>> tau(minmn);
-            std::vector<std::complex<double>> fact = a;
-            const int info_lq = scipy_LAPACKE_zgelqf(
-                LAPACK_ROW_MAJOR, m, n, fact.data(), n, tau.data()
-            );
+            // LQ decomposition: M = L * Q (column-major, Fortran LAPACK)
+            int info_lq = fortran_zgelqf(m, n, fact_col.data(), m, tau.data());
             if (info_lq != 0) {
-                throw std::runtime_error("lapacke_zgelqf failed with info=" + std::to_string(info_lq));
+                throw std::runtime_error("zgelqf(fortran) failed with info=" + std::to_string(info_lq));
             }
+            // Extract L (m × minmn, lower triangle of fact_col in col-major)
+            // col-major: L[i,j] = fact_col[j*m + i], valid for j <= i
             out.left_data.assign(static_cast<std::size_t>(m) * minmn, std::complex<double>(0.0, 0.0));
             for (int i = 0; i < m; ++i) {
                 const int jmax = std::min(i, minmn - 1);
                 for (int j = 0; j <= jmax; ++j) {
                     out.left_data[static_cast<std::size_t>(i) * minmn + static_cast<std::size_t>(j)] =
-                        fact[static_cast<std::size_t>(i) * n + static_cast<std::size_t>(j)];
+                        fact_col[static_cast<std::size_t>(j) * m + static_cast<std::size_t>(i)];
                 }
             }
-            out.right_data.assign(static_cast<std::size_t>(minmn) * n, std::complex<double>(0.0, 0.0));
-            for (int i = 0; i < minmn; ++i) {
-                std::copy_n(
-                    fact.data() + static_cast<std::size_t>(i) * n,
-                    static_cast<std::size_t>(n),
-                    out.right_data.data() + static_cast<std::size_t>(i) * n
-                );
+            // Extract first minmn rows for zunglq (col-major rows are interleaved)
+            std::vector<std::complex<double>> q_col(static_cast<std::size_t>(minmn) * n);
+            for (int j = 0; j < n; ++j) {
+                for (int i = 0; i < minmn; ++i) {
+                    q_col[static_cast<std::size_t>(j) * minmn + i] =
+                        fact_col[static_cast<std::size_t>(j) * m + i];
+                }
             }
-            const int info_q = scipy_LAPACKE_zunglq(
-                LAPACK_ROW_MAJOR, minmn, n, minmn, out.right_data.data(), n, tau.data()
-            );
+            int info_q = fortran_zunglq(minmn, n, minmn, q_col.data(), minmn, tau.data());
             if (info_q != 0) {
-                throw std::runtime_error("lapacke_zunglq failed with info=" + std::to_string(info_q));
+                throw std::runtime_error("zunglq(fortran) failed with info=" + std::to_string(info_q));
             }
+            // Convert Q from col-major to row-major output
+            out.right_data.resize(static_cast<std::size_t>(minmn) * n);
+            transpose_cm_to_rm(q_col.data(), minmn, n, out.right_data.data());
         } else {
-            // QR decomposition: M = Q * R  (absorb == 1)
-            std::vector<std::complex<double>> tau(minmn);
-            std::vector<std::complex<double>> fact = a;
-            const int info_qr = scipy_LAPACKE_zgeqrf(
-                LAPACK_ROW_MAJOR, m, n, fact.data(), n, tau.data()
-            );
+            // QR decomposition: M = Q * R  (absorb == 1, column-major, Fortran LAPACK)
+            int info_qr = fortran_zgeqrf(m, n, fact_col.data(), m, tau.data());
             if (info_qr != 0) {
-                throw std::runtime_error("lapacke_zgeqrf failed with info=" + std::to_string(info_qr));
+                throw std::runtime_error("zgeqrf(fortran) failed with info=" + std::to_string(info_qr));
             }
+            // Extract R (minmn × n, upper triangle of fact_col in col-major)
+            // col-major: R[i,j] = fact_col[j*m + i], valid for j >= i
             out.right_data.assign(static_cast<std::size_t>(minmn) * n, std::complex<double>(0.0, 0.0));
             for (int i = 0; i < minmn; ++i) {
                 for (int j = i; j < n; ++j) {
                     out.right_data[static_cast<std::size_t>(i) * n + static_cast<std::size_t>(j)] =
-                        fact[static_cast<std::size_t>(i) * n + static_cast<std::size_t>(j)];
+                        fact_col[static_cast<std::size_t>(j) * m + static_cast<std::size_t>(i)];
                 }
             }
-            out.left_data.assign(static_cast<std::size_t>(m) * minmn, std::complex<double>(0.0, 0.0));
-            for (int i = 0; i < m; ++i) {
-                for (int j = 0; j < minmn; ++j) {
-                    out.left_data[static_cast<std::size_t>(i) * minmn + static_cast<std::size_t>(j)] =
-                        fact[static_cast<std::size_t>(i) * n + static_cast<std::size_t>(j)];
-                }
-            }
-            const int info_q = scipy_LAPACKE_zungqr(
-                LAPACK_ROW_MAJOR, m, minmn, minmn, out.left_data.data(), minmn, tau.data()
-            );
+            // Extract first minmn columns for zungqr (contiguous in col-major)
+            std::vector<std::complex<double>> q_col(static_cast<std::size_t>(m) * minmn);
+            std::copy_n(fact_col.data(), static_cast<std::size_t>(m) * minmn, q_col.data());
+            int info_q = fortran_zungqr(m, minmn, minmn, q_col.data(), m, tau.data());
             if (info_q != 0) {
-                throw std::runtime_error("lapacke_zungqr failed with info=" + std::to_string(info_q));
+                throw std::runtime_error("zungqr(fortran) failed with info=" + std::to_string(info_q));
             }
+            // Convert Q from col-major to row-major output
+            out.left_data.resize(static_cast<std::size_t>(m) * minmn);
+            transpose_cm_to_rm(q_col.data(), m, minmn, out.left_data.data());
         }
         return out;
     }
     if (!skip_precheck && (absorb != 0) && (aspect >= tensor_cxx_full_keep_precheck_min_aspect())) {
-        std::vector<std::complex<double>> a_vals = a;
+        std::vector<std::complex<double>> a_vals_col = a_col;  // col-major copy
         std::vector<double> s_only(minmn);
-        // Use full SVD (jobz='S') for precheck — libflame's zgesdd doesn't support jobz='N'
-        // with dummy buffers. The cost is that U/Vt are computed but discarded, but this
-        // is still faster than a full SVD + truncation when truncation is needed.
-        std::vector<std::complex<double>> pre_u(static_cast<size_t>(m) * minmn);
-        std::vector<std::complex<double>> pre_vt(static_cast<size_t>(minmn) * n);
-        const int values_info = scipy_LAPACKE_zgesdd(
-            LAPACK_ROW_MAJOR,
+        // Column-major SVD precheck via Fortran interface
+        std::vector<std::complex<double>> pre_u_col(static_cast<size_t>(m) * minmn);
+        std::vector<std::complex<double>> pre_vt_col(static_cast<size_t>(minmn) * n);
+        int values_info = fortran_zgesdd(
             'S',
             m,
             n,
-            a_vals.data(),
-            n,
+            a_vals_col.data(),
+            m,        // lda = number of rows
             s_only.data(),
-            pre_u.data(),
-            minmn,  // ROW_MAJOR: ldu = number of columns in U (minmn)
-            pre_vt.data(),
-            n       // ROW_MAJOR: ldvt = number of columns in Vt (n)
+            pre_u_col.data(),
+            m,        // ldu = m
+            pre_vt_col.data(),
+            minmn     // ldvt = minmn
         );
         if (values_info != 0) {
-            throw std::runtime_error("lapacke_zgesdd(jobz=S) failed with info=" + std::to_string(values_info));
+            throw std::runtime_error("zgesdd(col,precheck) failed with info=" + std::to_string(values_info));
         }
         const std::size_t keep_only = choose_keep(s_only, cutoff, cutoff_mode, max_bond);
         svd_profile_record(m, n, static_cast<int>(keep_only), minmn, max_bond);
@@ -636,69 +781,64 @@ static SplitPairResult split_matrix_to_pair_result(
             out.right_shape = {static_cast<py::ssize_t>(minmn)};
             out.right_shape.insert(out.right_shape.end(), right_shape.begin(), right_shape.end());
 
+            std::vector<std::complex<double>> tau(minmn);
+            std::vector<std::complex<double>> fact_col = a_col;
+
             if (absorb == -1) {
-                std::vector<std::complex<double>> tau(minmn);
-                std::vector<std::complex<double>> fact = a;
-                const int info_lq = scipy_LAPACKE_zgelqf(
-                    LAPACK_ROW_MAJOR, m, n, fact.data(), n, tau.data()
-                );
+                // LQ (col-major, Fortran LAPACK)
+                int info_lq = fortran_zgelqf(m, n, fact_col.data(), m, tau.data());
                 if (info_lq != 0) {
-                    throw std::runtime_error("lapacke_zgelqf failed with info=" + std::to_string(info_lq));
+                    throw std::runtime_error("zgelqf(fortran) failed with info=" + std::to_string(info_lq));
                 }
+                // Extract L from col-major lower triangle
                 out.left_data.assign(static_cast<std::size_t>(m) * minmn, std::complex<double>(0.0, 0.0));
                 for (int i = 0; i < m; ++i) {
                     const int jmax = std::min(i, minmn - 1);
                     for (int j = 0; j <= jmax; ++j) {
                         out.left_data[static_cast<std::size_t>(i) * minmn + static_cast<std::size_t>(j)] =
-                            fact[static_cast<std::size_t>(i) * n + static_cast<std::size_t>(j)];
+                            fact_col[static_cast<std::size_t>(j) * m + static_cast<std::size_t>(i)];
                     }
                 }
-                out.right_data.assign(static_cast<std::size_t>(minmn) * n, std::complex<double>(0.0, 0.0));
-                for (int i = 0; i < minmn; ++i) {
-                    std::copy_n(
-                        fact.data() + static_cast<std::size_t>(i) * n,
-                        static_cast<std::size_t>(n),
-                        out.right_data.data() + static_cast<std::size_t>(i) * n
-                    );
+                // Extract first minmn rows for zunglq
+                std::vector<std::complex<double>> q_col(static_cast<std::size_t>(minmn) * n);
+                for (int j = 0; j < n; ++j) {
+                    for (int i = 0; i < minmn; ++i) {
+                        q_col[static_cast<std::size_t>(j) * minmn + i] =
+                            fact_col[static_cast<std::size_t>(j) * m + i];
+                    }
                 }
-                const int info_q = scipy_LAPACKE_zunglq(
-                    LAPACK_ROW_MAJOR, minmn, n, minmn, out.right_data.data(), n, tau.data()
-                );
+                int info_q = fortran_zunglq(minmn, n, minmn, q_col.data(), minmn, tau.data());
                 if (info_q != 0) {
-                    throw std::runtime_error("lapacke_zunglq failed with info=" + std::to_string(info_q));
+                    throw std::runtime_error("zunglq(fortran) failed with info=" + std::to_string(info_q));
                 }
+                out.right_data.resize(static_cast<std::size_t>(minmn) * n);
+                transpose_cm_to_rm(q_col.data(), minmn, n, out.right_data.data());
                 return out;
             }
 
             if (absorb == 1) {
-                std::vector<std::complex<double>> tau(minmn);
-                std::vector<std::complex<double>> fact = a;
-                const int info_qr = scipy_LAPACKE_zgeqrf(
-                    LAPACK_ROW_MAJOR, m, n, fact.data(), n, tau.data()
-                );
+                // QR (col-major, Fortran LAPACK)
+                int info_qr = fortran_zgeqrf(m, n, fact_col.data(), m, tau.data());
                 if (info_qr != 0) {
-                    throw std::runtime_error("lapacke_zgeqrf failed with info=" + std::to_string(info_qr));
+                    throw std::runtime_error("zgeqrf(fortran) failed with info=" + std::to_string(info_qr));
                 }
+                // Extract R from col-major upper triangle
                 out.right_data.assign(static_cast<std::size_t>(minmn) * n, std::complex<double>(0.0, 0.0));
                 for (int i = 0; i < minmn; ++i) {
                     for (int j = i; j < n; ++j) {
                         out.right_data[static_cast<std::size_t>(i) * n + static_cast<std::size_t>(j)] =
-                            fact[static_cast<std::size_t>(i) * n + static_cast<std::size_t>(j)];
+                            fact_col[static_cast<std::size_t>(j) * m + static_cast<std::size_t>(i)];
                     }
                 }
-                out.left_data.assign(static_cast<std::size_t>(m) * minmn, std::complex<double>(0.0, 0.0));
-                for (int i = 0; i < m; ++i) {
-                    for (int j = 0; j < minmn; ++j) {
-                        out.left_data[static_cast<std::size_t>(i) * minmn + static_cast<std::size_t>(j)] =
-                            fact[static_cast<std::size_t>(i) * n + static_cast<std::size_t>(j)];
-                    }
-                }
-                const int info_q = scipy_LAPACKE_zungqr(
-                    LAPACK_ROW_MAJOR, m, minmn, minmn, out.left_data.data(), minmn, tau.data()
-                );
+                // Extract first minmn columns for zungqr (contiguous in col-major)
+                std::vector<std::complex<double>> q_col(static_cast<std::size_t>(m) * minmn);
+                std::copy_n(fact_col.data(), static_cast<std::size_t>(m) * minmn, q_col.data());
+                int info_q = fortran_zungqr(m, minmn, minmn, q_col.data(), m, tau.data());
                 if (info_q != 0) {
-                    throw std::runtime_error("lapacke_zungqr failed with info=" + std::to_string(info_q));
+                    throw std::runtime_error("zungqr(fortran) failed with info=" + std::to_string(info_q));
                 }
+                out.left_data.resize(static_cast<std::size_t>(m) * minmn);
+                transpose_cm_to_rm(q_col.data(), m, minmn, out.left_data.data());
                 return out;
             }
         }
@@ -714,21 +854,21 @@ static SplitPairResult split_matrix_to_pair_result(
     u.resize(static_cast<std::size_t>(m) * minmn);
     vh_v.resize(static_cast<std::size_t>(minmn) * n);
 
-    const int info = scipy_LAPACKE_zgesdd(
-        LAPACK_ROW_MAJOR,
+    // Column-major SVD via Fortran interface — no LAPACKE overhead
+    int info = fortran_zgesdd(
         'S',
         m,
         n,
-        a.data(),
-        n,
+        a_col.data(),
+        m,        // lda = number of rows
         s.data(),
         u.data(),
-        minmn,
+        m,        // ldu = m
         vh_v.data(),
-        n
+        minmn     // ldvt = minmn
     );
     if (info != 0) {
-        throw std::runtime_error("lapacke_zgesdd failed with info=" + std::to_string(info));
+        throw std::runtime_error("zgesdd(col) failed with info=" + std::to_string(info));
     }
 
     const std::size_t keep = choose_keep(s, cutoff, cutoff_mode, max_bond);
@@ -767,6 +907,8 @@ static SplitPairResult split_matrix_to_pair_result(
     out.left_data.resize(static_cast<std::size_t>(m) * keep);
     out.right_data.resize(keep * static_cast<std::size_t>(n));
 
+    // U is m×minmn col-major: U[r,k] = u[k*m + r]
+    // VT is minmn×n col-major: VT[k,c] = vh_v[c*minmn + k]
     for (std::size_t k = 0; k < keep; ++k) {
         const double sval = s[k] * scale;
         const double factor_left =
@@ -777,11 +919,11 @@ static SplitPairResult split_matrix_to_pair_result(
             (absorb == 1) ? sval : 1.0;
         for (int r = 0; r < m; ++r) {
             out.left_data[static_cast<std::size_t>(r) * keep + k] =
-                u[static_cast<std::size_t>(r) * minmn + k] * factor_left;
+                u[static_cast<std::size_t>(k) * m + r] * factor_left;
         }
         for (int c = 0; c < n; ++c) {
             out.right_data[k * static_cast<std::size_t>(n) + static_cast<std::size_t>(c)] =
-                vh_v[k * static_cast<std::size_t>(n) + static_cast<std::size_t>(c)] * factor_right;
+                vh_v[static_cast<std::size_t>(c) * minmn + k] * factor_right;
         }
     }
 
@@ -1041,6 +1183,7 @@ static py::tuple adjacent_swap_split_standard(
         }
     }
 
+    // swap never needs precheck: bond dimension doesn't grow, SVD once is enough
     auto result = split_matrix_to_pair_result(
         a,
         static_cast<int>(rows),
@@ -1051,7 +1194,8 @@ static py::tuple adjacent_swap_split_standard(
         cutoff,
         cutoff_mode,
         max_bond,
-        renorm
+        renorm,
+        nullptr, false, /*skip_precheck=*/true
     );
     py::array_t<std::complex<double>> left_arr(result.left_shape);
     py::array_t<std::complex<double>> right_arr(result.right_shape);
@@ -1347,8 +1491,8 @@ py::tuple adjacent_swap_split(
     const int n = static_cast<int>(cols);
     const int minmn = std::min(m, n);
     std::vector<double> s(minmn);
-    std::vector<std::complex<double>> u(rows * minmn);
-    std::vector<std::complex<double>> vh(minmn * cols);
+    std::vector<std::complex<double>> u(static_cast<std::size_t>(rows) * minmn);
+    std::vector<std::complex<double>> vh(static_cast<std::size_t>(minmn) * cols);
 
     const int info = scipy_LAPACKE_zgesdd(
         LAPACK_ROW_MAJOR,
@@ -1395,8 +1539,8 @@ py::tuple adjacent_swap_split(
         for (std::size_t r = 0; r < rows; ++r) {
             left_data[r * keep + k] = u[r * minmn + k] * factor_left;
         }
-        for (std::size_t c = 0; c < cols; ++c) {
-            right_data[k * cols + c] = vh[k * cols + c] * factor_right;
+        for (std::size_t c = 0; c < static_cast<std::size_t>(cols); ++c) {
+            right_data[k * static_cast<std::size_t>(cols) + c] = vh[k * static_cast<std::size_t>(cols) + c] * factor_right;
         }
     }
 
@@ -3063,54 +3207,43 @@ static void canonize_bond_left(Tensor3& left, Tensor3& right) {
 
     if (minmn == 0) return;
 
-    // Step 1: QR of left tensor reshaped as (m, n) matrix
-    // left is stored row-major as (dl, dp, dr) → already (dl*dp, dr) in memory
+    // Step 1: Transpose left.data to column-major for efficient LAPACK
+    const auto mn = static_cast<std::size_t>(m) * static_cast<std::size_t>(n);
+    std::vector<std::complex<double>> left_col(mn);
+    transpose_rm_to_cm(left.data.data(), m, n, left_col.data());
+
+    // Step 2: QR decomposition (column-major, Fortran LAPACK)
     std::vector<std::complex<double>> tau(minmn);
-    const int info_qr = scipy_LAPACKE_zgeqrf(
-        LAPACK_ROW_MAJOR, m, n, left.data.data(), n, tau.data()
-    );
+    int info_qr = fortran_zgeqrf(m, n, left_col.data(), m, tau.data());
     if (info_qr != 0) {
-        throw std::runtime_error("canonize_bond_left: zgeqrf failed, info=" + std::to_string(info_qr));
+        throw std::runtime_error("canonize_bond_left: zgeqrf(col) failed, info=" + std::to_string(info_qr));
     }
 
-    // Extract R (minmn × n upper triangular) from the QR factorization
-    // R lives in the upper triangle of the factored matrix
+    // Extract R (minmn × n upper triangular) from col-major QR result
+    // col-major: R[i,j] = left_col[j*m + i] for j >= i
     std::vector<std::complex<double>> R(static_cast<std::size_t>(minmn) * n, 0.0);
     for (int i = 0; i < minmn; ++i) {
         for (int j = i; j < n; ++j) {
             R[static_cast<std::size_t>(i) * n + j] =
-                left.data[static_cast<std::size_t>(i) * n + j];
+                left_col[static_cast<std::size_t>(j) * m + i];
         }
     }
 
-    // Step 2: Form Q in left tensor
-    // Copy the Householder vectors into left, then call zungqr
-    // After zgeqrf, left.data contains the Householder vectors in the lower triangle
-    // and diagonal/upper triangle. For zungqr, we need the first minmn columns.
-    // Actually, zgeqrf stores the result in-place. We need to set up the matrix
-    // for zungqr which expects the full m×n matrix with Householder vectors.
-    // left.data is already in the right format (m rows × n cols).
-    // zungqr will overwrite it with Q (m × minmn).
-    // But zungqr expects lda = minmn for the m×minmn output.
-    // We need to compact the data.
-    std::vector<std::complex<double>> Q_work(static_cast<std::size_t>(m) * minmn);
-    for (int i = 0; i < m; ++i) {
-        for (int j = 0; j < minmn; ++j) {
-            Q_work[static_cast<std::size_t>(i) * minmn + j] =
-                left.data[static_cast<std::size_t>(i) * n + j];
-        }
-    }
-    const int info_q = scipy_LAPACKE_zungqr(
-        LAPACK_ROW_MAJOR, m, minmn, minmn, Q_work.data(), minmn, tau.data()
-    );
+    // Step 3: Generate Q from first minmn columns of QR result (col-major)
+    // First minmn columns are contiguous in col-major: left_col[0..minmn*m-1]
+    std::vector<std::complex<double>> Q_col(static_cast<std::size_t>(m) * minmn);
+    std::copy_n(left_col.data(), static_cast<std::size_t>(m) * minmn, Q_col.data());
+    int info_q = fortran_zungqr(m, minmn, minmn, Q_col.data(), m, tau.data());
     if (info_q != 0) {
-        throw std::runtime_error("canonize_bond_left: zungqr failed, info=" + std::to_string(info_q));
+        throw std::runtime_error("canonize_bond_left: zungqr(col) failed, info=" + std::to_string(info_q));
     }
 
-    left.data = std::move(Q_work);
+    // Convert Q from col-major to row-major
+    left.data.resize(static_cast<std::size_t>(m) * minmn);
+    transpose_cm_to_rm(Q_col.data(), m, minmn, left.data.data());
     left.dr = minmn;
 
-    // Step 3: Multiply R × right → new_right
+    // Step 4: Multiply R × right → new_right (row-major zgemm)
     // R: (minmn, n), right: (n, dp2*dr2) → (minmn, dp2*dr2)
     const int dp2 = static_cast<int>(right.dp);
     const int dr2 = static_cast<int>(right.dr);
@@ -3275,10 +3408,10 @@ py::list long_range_gate_split(
             max_bond,
             renorm,
             &profile,
-            false,
-            false,
-            false,  // gate_stage=false for forward swap
-            &ws     // reuse pre-allocated SVD buffers
+            false,           // gate_stage
+            true,            // skip_precheck: swap never needs precheck
+            false,           // force_qr_lq
+            &ws
         );
         if (profile.enabled) {
             profile.forward_svd_s += std::chrono::duration<double>(
@@ -3430,7 +3563,10 @@ py::list long_range_gate_split(
             max_bond,
             renorm,
             &profile,
-            true  // gate_stage=true for backward swap
+            true,   // gate_stage=true for backward swap
+            true,   // skip_precheck: swap never needs precheck
+            false,  // force_qr_lq
+            &ws
         );
         tl.dl = lr.left_shape[0];
         tl.dp = lr.left_shape[1];
@@ -3619,10 +3755,10 @@ py::list long_range_gate_split_forward(
             max_bond,
             renorm,
             &profile,
-            false,
-            false,
-            false,  // gate_stage=false for forward swap
-            &ws     // reuse pre-allocated SVD buffers
+            false,           // gate_stage
+            true,            // skip_precheck: swap never needs precheck
+            false,           // force_qr_lq
+            &ws
         );
         if (profile.enabled) {
             profile.forward_svd_s += std::chrono::duration<double>(
