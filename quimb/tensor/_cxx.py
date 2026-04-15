@@ -55,6 +55,8 @@ try:
     from ._tensor_cxx import matrix_svd_split as _matrix_svd_split_cxx
     from ._tensor_cxx import batch_adjacent_gate_split as _batch_gate_split_cxx
     from ._tensor_cxx import run_mps_gates as _run_mps_gates_cxx
+    from ._tensor_cxx import run_mps_all_gates as _run_mps_all_gates_cxx
+    from ._tensor_cxx import run_single_long_range_gate as _run_single_lr_cxx
 except ImportError:  # pragma: no cover - optional extension
     _axis_map_cxx = None
     _adjacent_gate_split_cxx = None
@@ -64,6 +66,8 @@ except ImportError:  # pragma: no cover - optional extension
     _matrix_svd_split_cxx = None
     _batch_gate_split_cxx = None
     _run_mps_gates_cxx = None
+    _run_mps_all_gates_cxx = None
+    _run_single_lr_cxx = None
 
 
 def axis_map(source, target):
@@ -76,6 +80,7 @@ def adjacent_swap_split(*args):
     if (
         _adjacent_swap_split_cxx is None
         or os.environ.get("QUIMB_USE_TENSOR_CXX") != "1"
+        or os.environ.get("QUIMB_USE_TENSOR_CXX_ADJ_SWAP_SPLIT") != "1"
     ):
         return None
     max_work = int(os.environ.get("QUIMB_TENSOR_CXX_MAX_WORK", "0"))
@@ -152,6 +157,16 @@ def _debug_adjacent_gate_split():
         "ADJ": os.environ.get("QUIMB_USE_TENSOR_CXX_ADJ_GATE_SPLIT"),
         "MAX_WORK": int(os.environ.get("QUIMB_TENSOR_CXX_MAX_WORK", "0")),
     }
+
+
+def run_mps_all_gates(*args):
+    if (
+        _run_mps_all_gates_cxx is None
+        or os.environ.get("QUIMB_USE_TENSOR_CXX") != "1"
+        or os.environ.get("QUIMB_USE_TENSOR_CXX_RUN_MPS_ALL") != "1"
+    ):
+        return None
+    return _run_mps_all_gates_cxx(*args)
 
 
 def long_range_gate_split(*args):
@@ -258,6 +273,39 @@ def run_mps_gates(tensor_chain, gate_matrices, gate_sites,
         return _run_mps_gates_cxx(
             tensor_chain, gate_matrices, gate_sites,
             absorb, cutoff, cutoff_mode, max_bond, renorm,
+        )
+    except Exception:
+        return None
+
+
+def run_single_long_range_gate(
+    tensor_chain, gate_matrix, i, j,
+    absorb_gate,
+    cutoff, cutoff_mode, max_bond, renorm,
+):
+    """Process one non-adjacent gate via C++ with per-swap QR canonicalization.
+
+    Args:
+        tensor_chain: list of numpy arrays (MPS tensors in standard layout)
+        gate_matrix: numpy array (2,2,2,2) gate matrix
+        i, j: gate sites (i < j, non-adjacent)
+        absorb_gate: absorb direction for gate step
+        cutoff, cutoff_mode, max_bond, renorm: SVD params
+
+    Returns:
+        updated_chain or None if unavailable.
+    """
+    if (
+        _run_single_lr_cxx is None
+        or os.environ.get("QUIMB_USE_TENSOR_CXX") != "1"
+        or os.environ.get("QUIMB_USE_TENSOR_CXX_LONG_RANGE") != "1"
+    ):
+        return None
+    try:
+        return _run_single_lr_cxx(
+            tensor_chain, gate_matrix, i, j,
+            absorb_gate,
+            cutoff, cutoff_mode, max_bond, renorm,
         )
     except Exception:
         return None

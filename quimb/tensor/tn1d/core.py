@@ -2530,6 +2530,15 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
             tensors.append(data)
             metas.append((T, bond_left, ix_site, bond_right))
 
+        # Heuristic: skip CXX forward kernel when bond dimensions are large,
+        # where the CXX path has higher overhead than Python's swap chain.
+        _fwd_max_bond = int(os.environ.get(
+            "QUIMB_TENSOR_CXX_FORWARD_MAX_BOND", "256"))
+        if _fwd_max_bond > 0:
+            for t in tensors:
+                if max(t.shape) > _fwd_max_bond:
+                    return False
+
         gate_dims = tuple(mps.ind_size(mps.site_ind(site)) for site in where)
         gate = np.asarray(G)
         if gate.ndim != 4:

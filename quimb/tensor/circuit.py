@@ -4744,6 +4744,62 @@ class CircuitMPS(Circuit):
     def _init_state(self, N, dtype="complex128"):
         return MPS_computational_state("0" * N, dtype=dtype)
 
+    def to_dense(
+        self,
+        reverse=False,
+        optimize="auto-hq",
+        simplify_sequence="R",
+        simplify_atol=1e-12,
+        simplify_equalize_norms=True,
+        backend=None,
+        dtype=None,
+        rehearse=False,
+    ):
+        """Generate the dense representation, bypassing expensive path search.
+
+        For MPS the optimal contraction path is trivially sequential
+        (left-to-right), so we skip ``contraction_tree`` (which calls
+        cotengra ``auto-hq`` and can take ~30 s) and let the default
+        greedy strategy find the path in microseconds.
+        """
+        psi = self.get_psi_simplified(
+            seq=simplify_sequence,
+            atol=simplify_atol,
+            equalize_norms=simplify_equalize_norms,
+        )
+        self._maybe_convert(psi, dtype)
+
+        if rehearse == "tn":
+            return psi
+
+        output_inds = tuple(map(psi.site_ind, range(self.N)))
+        if reverse:
+            output_inds = output_inds[::-1]
+
+        if rehearse:
+            # still need a tree for rehearsal; use greedy (fast)
+            tree = psi.contraction_tree(
+                output_inds=output_inds, optimize="greedy",
+            )
+            return rehearsal_dict(psi, tree)
+
+        # skip contraction_tree entirely — use default greedy strategy
+        psi_tensor = psi.contract(
+            all,
+            output_inds=output_inds,
+            optimize=None,
+            backend=backend,
+        ).data
+
+        k = reshape(psi_tensor, (-1, 1))
+
+        if isinstance(k, np.ndarray):
+            import quimb as qu
+
+            k = qu.qarray(k)
+
+        return k
+
     def apply_gates(self, gates, progbar=False, **gate_opts):
         if progbar:
             from ..utils import progbar as _progbar
@@ -4788,10 +4844,15 @@ class CircuitMPS(Circuit):
                     )
 
     def _try_apply_gates_cxx(self, gates, **gate_opts):
-        """Process gates in order, using C++ run_mps_gates for consecutive
-        runs of adjacent 2-qubit gates.
+        """Process gates via C++ acceleration.
 
-        Falls back to Python if any gate is non-adjacent or the C++ call fails.
+        Two-phase hybrid approach:
+        - Adjacent + single-qubit gates: processed via CXX run_mps_gates batch
+        - Long-range gates: processed via Python _apply_gate (numpy LAPACK)
+
+        Note: CircuitPermMPS uses qubit permutation tracking that requires all
+        gates to go through _apply_gate. Skip CXX path for PermMPS.
+
         Returns True if all gates were processed, False otherwise.
         """
         import numpy as np
@@ -4800,8 +4861,13 @@ class CircuitMPS(Circuit):
         mps = self._psi
         L = mps.L
 
-        # Phase 1: Check all gates are processable and pre-extract matrices
-        classified = []  # list of ('single', gate) or ('adj', G_matrix, i, j)
+        # CircuitPermMPS maintains qubit_pos that changes after non-adjacent gates.
+        # Pre-classification would use stale qubit_pos, so fall through to Python.
+        if hasattr(self, 'qubit_pos'):
+            return False
+
+        # Phase 1: Classify all gates (CircuitMPS only — no qubit_pos changes)
+        classified = []  # ('single', gate) | ('adj', G, i, j) | ('long_range', gate)
         for gate in gates:
             nq = gate.total_qubit_count
             if nq == 1:
@@ -4811,31 +4877,30 @@ class CircuitMPS(Circuit):
                 return False  # can't handle 3+ qubit gates
             qubits = gate.qubits
             i, j = qubits
-            if abs(i - j) != 1:
-                return False  # can't handle non-adjacent gates
             G = gate.array
             if G is None:
                 return False
             G = np.asarray(G, dtype=complex)
-            if G.shape != (4, 4):
-                G = G.reshape(2, 2, 2, 2)
+            if abs(i - j) != 1:
+                # Non-adjacent: store original gate for Python fallback
+                classified.append(('long_range', gate))
             else:
-                if i > j:
-                    G = G.reshape(2, 2, 2, 2).transpose(1, 0, 3, 2)
-                else:
+                # Adjacent: pre-reshape for run_mps_gates
+                if G.shape != (4, 4):
                     G = G.reshape(2, 2, 2, 2)
-            classified.append(('adj', G, min(i, j), max(i, j)))
+                else:
+                    if i > j:
+                        G = G.reshape(2, 2, 2, 2).transpose(1, 0, 3, 2)
+                    else:
+                        G = G.reshape(2, 2, 2, 2)
+                classified.append(('adj', G, min(i, j), max(i, j)))
 
-        if not any(c[0] == 'adj' for c in classified):
-            return False  # no adjacent 2-qubit gates, let Python handle
-
-        # Get compression options
+        # Parameter conversion
         absorb = gate_opts.get("absorb", "auto")
         cutoff = gate_opts.get("cutoff", 1e-10)
         cutoff_mode = gate_opts.get("cutoff_mode", "rsum2")
         max_bond = gate_opts.get("max_bond", None)
         renorm = gate_opts.get("renorm", None)
-
         _ABSORB_MAP = {"left": -1, "both": 0, "right": 1, "auto": 1}
         _CUTOFF_MODE_MAP = {"abs": 1, "rel": 2, "sum2": 3, "rsum2": 4}
         absorb_int = _ABSORB_MAP.get(absorb, 1)
@@ -4843,7 +4908,7 @@ class CircuitMPS(Circuit):
         max_bond_int = -1 if max_bond is None else max_bond
         renorm_int = 0 if renorm is None else renorm
 
-        # Helper: extract MPS tensor chain with layout conversion
+        # Layout conversion helpers
         def extract_chain():
             chain = []
             ndims = []
@@ -4859,7 +4924,6 @@ class CircuitMPS(Circuit):
                 chain.append(arr)
             return chain, ndims
 
-        # Helper: write C++ results back to MPS
         def write_back(result, site_ndims):
             for site in range(L):
                 arr = np.asarray(result[site])
@@ -4874,12 +4938,18 @@ class CircuitMPS(Circuit):
         idx = 0
         while idx < len(classified):
             entry = classified[idx]
+
             if entry[0] == 'single':
                 self._apply_gate(entry[1], **gate_opts)
                 idx += 1
                 continue
 
-            # Collect consecutive adjacent gates
+            if entry[0] == 'long_range':
+                self._apply_gate(entry[1], **gate_opts)
+                idx += 1
+                continue
+
+            # Collect consecutive adjacent gates for batch CXX processing
             pending_adj = []
             while idx < len(classified) and classified[idx][0] == 'adj':
                 _, G, si, sj = classified[idx]

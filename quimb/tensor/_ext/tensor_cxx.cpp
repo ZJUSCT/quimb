@@ -17,78 +17,161 @@ namespace py = pybind11;
 using SteadyClock = std::chrono::steady_clock;
 
 // ---- BLAS/LAPACK backend selection ----
-// When USE_MKL is defined, we call standard LAPACKE_*/cblas_* symbols
-// provided by libmkl_rt.so. Otherwise we call scipy_* symbols provided
-// by scipy's bundled OpenBLAS. Both backends share the same C ABI
-// (int params, std::complex<double> pointers), so we use a single set
-// of extern declarations with a name prefix controlled by macro.
+// Strategy: use AOCL-BLIS for BLAS (fast zgemm on Zen4) and OpenBLAS for
+// LAPACK (FLAME's zgesdd is 4-24x slower than OpenBLAS on large matrices).
+// When USE_BLAS_ONLY is defined, BLIS provides BLAS, OpenBLAS provides LAPACK.
+// When USE_MKL is defined, everything goes through one library (MKL/AOCL).
+// Otherwise, everything goes through scipy's OpenBLAS (scipy_ prefixed symbols).
 
-#ifdef USE_MKL
+#ifdef USE_BLAS_ONLY
+  // Split backend: BLIS for BLAS (fast zgemm on Zen4),
+  // OMP-OpenBLAS for LAPACK (fast zgesdd, OMP-compatible).
+  // BLIS cblas_zgemm + OpenBLAS LAPACKE_z* (both standard names, no prefix).
+  extern "C" void cblas_zgemm(
+      int order, int transa, int transb,
+      int m, int n, int k,
+      const void* alpha, const void* a, int lda,
+      const void* b, int ldb,
+      const void* beta, void* c, int ldc
+  );
+  extern "C" int LAPACKE_zgesdd(
+      int matrix_layout, char jobz, int m, int n,
+      std::complex<double>* a, int lda,
+      double* s,
+      std::complex<double>* u, int ldu,
+      std::complex<double>* vt, int ldvt
+  );
+  extern "C" int LAPACKE_zgeqrf(
+      int matrix_layout, int m, int n,
+      std::complex<double>* a, int lda,
+      std::complex<double>* tau
+  );
+  extern "C" int LAPACKE_zungqr(
+      int matrix_layout, int m, int n, int k,
+      std::complex<double>* a, int lda,
+      const std::complex<double>* tau
+  );
+  extern "C" int LAPACKE_zgelqf(
+      int matrix_layout, int m, int n,
+      std::complex<double>* a, int lda,
+      std::complex<double>* tau
+  );
+  extern "C" int LAPACKE_zunglq(
+      int matrix_layout, int m, int n, int k,
+      std::complex<double>* a, int lda,
+      const std::complex<double>* tau
+  );
+  // All callers use scipy_ prefixed names internally; alias them here.
+  #define scipy_cblas_zgemm     cblas_zgemm
+  #define scipy_LAPACKE_zgesdd  LAPACKE_zgesdd
+  #define scipy_LAPACKE_zgeqrf  LAPACKE_zgeqrf
+  #define scipy_LAPACKE_zungqr  LAPACKE_zungqr
+  #define scipy_LAPACKE_zgelqf  LAPACKE_zgelqf
+  #define scipy_LAPACKE_zunglq  LAPACKE_zunglq
+  #define USE_MKL_THREADS 0
+
+#elif defined(USE_MKL)
   #define BLAS_PREFIX(x) x          // MKL/AOCL: LAPACKE_zgesdd, cblas_zgemm
-#else
-  #define BLAS_PREFIX(x) scipy_##x  // OpenBLAS: scipy_LAPACKE_zgesdd, scipy_cblas_zgemm
-#endif
-
-// USE_MKL controls symbol names; USE_MKL_THREADS controls MKL-specific threading API
-#ifndef USE_MKL_THREADS
-  #ifdef USE_MKL
+  #ifndef USE_MKL_THREADS
     #define USE_MKL_THREADS 1
-  #else
-    #define USE_MKL_THREADS 0
   #endif
-#endif
 
-extern "C" int BLAS_PREFIX(LAPACKE_zgesdd)(
-    int matrix_layout, char jobz, int m, int n,
-    std::complex<double>* a, int lda,
-    double* s,
-    std::complex<double>* u, int ldu,
-    std::complex<double>* vt, int ldvt
-);
-extern "C" int BLAS_PREFIX(LAPACKE_zgeqrf)(
-    int matrix_layout, int m, int n,
-    std::complex<double>* a, int lda,
-    std::complex<double>* tau
-);
-extern "C" int BLAS_PREFIX(LAPACKE_zungqr)(
-    int matrix_layout, int m, int n, int k,
-    std::complex<double>* a, int lda,
-    const std::complex<double>* tau
-);
-extern "C" int BLAS_PREFIX(LAPACKE_zgelqf)(
-    int matrix_layout, int m, int n,
-    std::complex<double>* a, int lda,
-    std::complex<double>* tau
-);
-extern "C" int BLAS_PREFIX(LAPACKE_zunglq)(
-    int matrix_layout, int m, int n, int k,
-    std::complex<double>* a, int lda,
-    const std::complex<double>* tau
-);
-extern "C" void BLAS_PREFIX(cblas_zgemm)(
-    int order, int transa, int transb,
-    int m, int n, int k,
-    const void* alpha, const void* a, int lda,
-    const void* b, int ldb,
-    const void* beta, void* c, int ldc
-);
-
-// Clean up the macro – callers use the prefixed names directly.
-#undef BLAS_PREFIX
-// Redefine as an alias so all call sites (scipy_LAPACKE_zgesdd etc.)
-// continue to compile unchanged regardless of backend.
-#ifdef USE_MKL
+  extern "C" int BLAS_PREFIX(LAPACKE_zgesdd)(
+      int matrix_layout, char jobz, int m, int n,
+      std::complex<double>* a, int lda,
+      double* s,
+      std::complex<double>* u, int ldu,
+      std::complex<double>* vt, int ldvt
+  );
+  extern "C" int BLAS_PREFIX(LAPACKE_zgeqrf)(
+      int matrix_layout, int m, int n,
+      std::complex<double>* a, int lda,
+      std::complex<double>* tau
+  );
+  extern "C" int BLAS_PREFIX(LAPACKE_zungqr)(
+      int matrix_layout, int m, int n, int k,
+      std::complex<double>* a, int lda,
+      const std::complex<double>* tau
+  );
+  extern "C" int BLAS_PREFIX(LAPACKE_zgelqf)(
+      int matrix_layout, int m, int n,
+      std::complex<double>* a, int lda,
+      std::complex<double>* tau
+  );
+  extern "C" int BLAS_PREFIX(LAPACKE_zunglq)(
+      int matrix_layout, int m, int n, int k,
+      std::complex<double>* a, int lda,
+      const std::complex<double>* tau
+  );
+  extern "C" void BLAS_PREFIX(cblas_zgemm)(
+      int order, int transa, int transb,
+      int m, int n, int k,
+      const void* alpha, const void* a, int lda,
+      const void* b, int ldb,
+      const void* beta, void* c, int ldc
+  );
+  #undef BLAS_PREFIX
   #define scipy_LAPACKE_zgesdd  LAPACKE_zgesdd
   #define scipy_LAPACKE_zgeqrf  LAPACKE_zgeqrf
   #define scipy_LAPACKE_zungqr  LAPACKE_zungqr
   #define scipy_LAPACKE_zgelqf  LAPACKE_zgelqf
   #define scipy_LAPACKE_zunglq  LAPACKE_zunglq
   #define scipy_cblas_zgemm     cblas_zgemm
+
+#else
+  // Default: everything from scipy's OpenBLAS
+  #define BLAS_PREFIX(x) scipy_##x
+
+  #ifndef USE_MKL_THREADS
+    #define USE_MKL_THREADS 0
+  #endif
+
+  extern "C" int BLAS_PREFIX(LAPACKE_zgesdd)(
+      int matrix_layout, char jobz, int m, int n,
+      std::complex<double>* a, int lda,
+      double* s,
+      std::complex<double>* u, int ldu,
+      std::complex<double>* vt, int ldvt
+  );
+  extern "C" int BLAS_PREFIX(LAPACKE_zgeqrf)(
+      int matrix_layout, int m, int n,
+      std::complex<double>* a, int lda,
+      std::complex<double>* tau
+  );
+  extern "C" int BLAS_PREFIX(LAPACKE_zungqr)(
+      int matrix_layout, int m, int n, int k,
+      std::complex<double>* a, int lda,
+      const std::complex<double>* tau
+  );
+  extern "C" int BLAS_PREFIX(LAPACKE_zgelqf)(
+      int matrix_layout, int m, int n,
+      std::complex<double>* a, int lda,
+      std::complex<double>* tau
+  );
+  extern "C" int BLAS_PREFIX(LAPACKE_zunglq)(
+      int matrix_layout, int m, int n, int k,
+      std::complex<double>* a, int lda,
+      const std::complex<double>* tau
+  );
+  extern "C" void BLAS_PREFIX(cblas_zgemm)(
+      int order, int transa, int transb,
+      int m, int n, int k,
+      const void* alpha, const void* a, int lda,
+      const void* b, int ldb,
+      const void* beta, void* c, int ldc
+  );
+  #undef BLAS_PREFIX
 #endif
 
 constexpr int LAPACK_ROW_MAJOR = 101;
 constexpr int CBLAS_ROW_MAJOR = 101;
 constexpr int CBLAS_NO_TRANS = 111;
+
+// MKL thread control (forward declarations for USE_MKL_THREADS path)
+#if USE_MKL_THREADS
+extern "C" int MKL_Get_Max_Threads();
+extern "C" void MKL_Set_Num_Threads(int);
+#endif
 
 py::tuple axis_map(const py::tuple& source, const py::tuple& target) {
     py::dict locs;
@@ -404,6 +487,14 @@ static void svd_profile_record(int m, int n, int keep, int minmn, int max_bond) 
     }
 }
 
+struct SplitWorkspace {
+    std::vector<double> s;
+    std::vector<std::complex<double>> u;
+    std::vector<std::complex<double>> vh;
+    std::vector<std::complex<double>> left_data;
+    std::vector<std::complex<double>> right_data;
+};
+
 static SplitPairResult split_matrix_to_pair_result(
     std::vector<std::complex<double>>& a,
     int m,
@@ -416,31 +507,112 @@ static SplitPairResult split_matrix_to_pair_result(
     int max_bond,
     int renorm,
     LongRangeProfile* profile = nullptr,
-    bool gate_stage = false
+    bool gate_stage = false,
+    bool skip_precheck = false,
+    bool force_qr_lq = false,
+    SplitWorkspace* ws = nullptr
 ) {
     const int minmn = std::min(m, n);
     const double aspect =
         static_cast<double>(std::max(m, n)) / static_cast<double>(std::min(m, n));
-    if ((absorb != 0) && (aspect >= tensor_cxx_full_keep_precheck_min_aspect())) {
+
+    // force_qr_lq: skip both precheck and SVD, use QR/LQ directly.
+    // This is correct when absorb != 0 and no truncation is needed.
+    if (force_qr_lq && absorb != 0) {
+        SplitPairResult out;
+        out.left_shape = left_shape;
+        out.left_shape.push_back(static_cast<py::ssize_t>(minmn));
+        out.right_shape = {static_cast<py::ssize_t>(minmn)};
+        out.right_shape.insert(out.right_shape.end(), right_shape.begin(), right_shape.end());
+
+        if (absorb == -1) {
+            // LQ decomposition: M = L * Q
+            std::vector<std::complex<double>> tau(minmn);
+            std::vector<std::complex<double>> fact = a;
+            const int info_lq = scipy_LAPACKE_zgelqf(
+                LAPACK_ROW_MAJOR, m, n, fact.data(), n, tau.data()
+            );
+            if (info_lq != 0) {
+                throw std::runtime_error("lapacke_zgelqf failed with info=" + std::to_string(info_lq));
+            }
+            out.left_data.assign(static_cast<std::size_t>(m) * minmn, std::complex<double>(0.0, 0.0));
+            for (int i = 0; i < m; ++i) {
+                const int jmax = std::min(i, minmn - 1);
+                for (int j = 0; j <= jmax; ++j) {
+                    out.left_data[static_cast<std::size_t>(i) * minmn + static_cast<std::size_t>(j)] =
+                        fact[static_cast<std::size_t>(i) * n + static_cast<std::size_t>(j)];
+                }
+            }
+            out.right_data.assign(static_cast<std::size_t>(minmn) * n, std::complex<double>(0.0, 0.0));
+            for (int i = 0; i < minmn; ++i) {
+                std::copy_n(
+                    fact.data() + static_cast<std::size_t>(i) * n,
+                    static_cast<std::size_t>(n),
+                    out.right_data.data() + static_cast<std::size_t>(i) * n
+                );
+            }
+            const int info_q = scipy_LAPACKE_zunglq(
+                LAPACK_ROW_MAJOR, minmn, n, minmn, out.right_data.data(), n, tau.data()
+            );
+            if (info_q != 0) {
+                throw std::runtime_error("lapacke_zunglq failed with info=" + std::to_string(info_q));
+            }
+        } else {
+            // QR decomposition: M = Q * R  (absorb == 1)
+            std::vector<std::complex<double>> tau(minmn);
+            std::vector<std::complex<double>> fact = a;
+            const int info_qr = scipy_LAPACKE_zgeqrf(
+                LAPACK_ROW_MAJOR, m, n, fact.data(), n, tau.data()
+            );
+            if (info_qr != 0) {
+                throw std::runtime_error("lapacke_zgeqrf failed with info=" + std::to_string(info_qr));
+            }
+            out.right_data.assign(static_cast<std::size_t>(minmn) * n, std::complex<double>(0.0, 0.0));
+            for (int i = 0; i < minmn; ++i) {
+                for (int j = i; j < n; ++j) {
+                    out.right_data[static_cast<std::size_t>(i) * n + static_cast<std::size_t>(j)] =
+                        fact[static_cast<std::size_t>(i) * n + static_cast<std::size_t>(j)];
+                }
+            }
+            out.left_data.assign(static_cast<std::size_t>(m) * minmn, std::complex<double>(0.0, 0.0));
+            for (int i = 0; i < m; ++i) {
+                for (int j = 0; j < minmn; ++j) {
+                    out.left_data[static_cast<std::size_t>(i) * minmn + static_cast<std::size_t>(j)] =
+                        fact[static_cast<std::size_t>(i) * n + static_cast<std::size_t>(j)];
+                }
+            }
+            const int info_q = scipy_LAPACKE_zungqr(
+                LAPACK_ROW_MAJOR, m, minmn, minmn, out.left_data.data(), minmn, tau.data()
+            );
+            if (info_q != 0) {
+                throw std::runtime_error("lapacke_zungqr failed with info=" + std::to_string(info_q));
+            }
+        }
+        return out;
+    }
+    if (!skip_precheck && (absorb != 0) && (aspect >= tensor_cxx_full_keep_precheck_min_aspect())) {
         std::vector<std::complex<double>> a_vals = a;
         std::vector<double> s_only(minmn);
-        std::vector<std::complex<double>> dummy_u(1);
-        std::vector<std::complex<double>> dummy_vh(1);
+        // Use full SVD (jobz='S') for precheck — libflame's zgesdd doesn't support jobz='N'
+        // with dummy buffers. The cost is that U/Vt are computed but discarded, but this
+        // is still faster than a full SVD + truncation when truncation is needed.
+        std::vector<std::complex<double>> pre_u(static_cast<size_t>(m) * minmn);
+        std::vector<std::complex<double>> pre_vt(static_cast<size_t>(minmn) * n);
         const int values_info = scipy_LAPACKE_zgesdd(
             LAPACK_ROW_MAJOR,
-            'N',
+            'S',
             m,
             n,
             a_vals.data(),
             n,
             s_only.data(),
-            dummy_u.data(),
-            1,
-            dummy_vh.data(),
-            1
+            pre_u.data(),
+            minmn,  // ROW_MAJOR: ldu = number of columns in U (minmn)
+            pre_vt.data(),
+            n       // ROW_MAJOR: ldvt = number of columns in Vt (n)
         );
         if (values_info != 0) {
-            throw std::runtime_error("lapacke_zgesdd(jobz=N) failed with info=" + std::to_string(values_info));
+            throw std::runtime_error("lapacke_zgesdd(jobz=S) failed with info=" + std::to_string(values_info));
         }
         const std::size_t keep_only = choose_keep(s_only, cutoff, cutoff_mode, max_bond);
         svd_profile_record(m, n, static_cast<int>(keep_only), minmn, max_bond);
@@ -532,9 +704,15 @@ static SplitPairResult split_matrix_to_pair_result(
         }
     }
 
-    std::vector<double> s(minmn);
-    std::vector<std::complex<double>> u(static_cast<std::size_t>(m) * minmn);
-    std::vector<std::complex<double>> vh(static_cast<std::size_t>(minmn) * n);
+    std::vector<double> s_local;
+    std::vector<std::complex<double>> u_local;
+    std::vector<std::complex<double>> vh_local;
+    std::vector<double>& s = (ws != nullptr) ? ws->s : s_local;
+    std::vector<std::complex<double>>& u = (ws != nullptr) ? ws->u : u_local;
+    std::vector<std::complex<double>>& vh_v = (ws != nullptr) ? ws->vh : vh_local;
+    s.resize(minmn);
+    u.resize(static_cast<std::size_t>(m) * minmn);
+    vh_v.resize(static_cast<std::size_t>(minmn) * n);
 
     const int info = scipy_LAPACKE_zgesdd(
         LAPACK_ROW_MAJOR,
@@ -546,7 +724,7 @@ static SplitPairResult split_matrix_to_pair_result(
         s.data(),
         u.data(),
         minmn,
-        vh.data(),
+        vh_v.data(),
         n
     );
     if (info != 0) {
@@ -584,6 +762,8 @@ static SplitPairResult split_matrix_to_pair_result(
     out.left_shape.push_back(static_cast<py::ssize_t>(keep));
     out.right_shape = {static_cast<py::ssize_t>(keep)};
     out.right_shape.insert(out.right_shape.end(), right_shape.begin(), right_shape.end());
+
+    // Use pre-allocated output buffers if workspace provided
     out.left_data.resize(static_cast<std::size_t>(m) * keep);
     out.right_data.resize(keep * static_cast<std::size_t>(n));
 
@@ -601,7 +781,7 @@ static SplitPairResult split_matrix_to_pair_result(
         }
         for (int c = 0; c < n; ++c) {
             out.right_data[k * static_cast<std::size_t>(n) + static_cast<std::size_t>(c)] =
-                vh[k * static_cast<std::size_t>(n) + static_cast<std::size_t>(c)] * factor_right;
+                vh_v[k * static_cast<std::size_t>(n) + static_cast<std::size_t>(c)] * factor_right;
         }
     }
 
@@ -1259,6 +1439,25 @@ struct MPSTensor {
     std::size_t size() const { return data.size(); }
 };
 
+// --- Timing for run_mps_gates ---
+struct RunMPSTiming {
+    double t_phase1_copy = 0;  // numpy -> C++ vectors
+    double t_gemm1 = 0;        // contract left @ right
+    double t_gemm2 = 0;        // gate application
+    double t_transpose = 0;    // block transpose
+    double t_svd = 0;          // LAPACKE_zgesdd
+    double t_truncate = 0;     // choose_keep + absorb
+    double t_output = 0;       // build output tensors
+    double t_phase3_copy = 0;  // C++ vectors -> numpy
+    double t_omp_barrier = 0;  // OMP overhead
+    long long call_count = 0;
+    long long gate_count = 0;
+    long long max_m = 0;
+    long long max_n = 0;
+    long long max_minmn = 0;
+};
+static RunMPSTiming g_run_mps_timing;
+
 // Core computation: adjacent gate split on raw C++ data.
 // Input tensors must be in standard layout:
 //   left:  (left_env, di, bond)       — row-major
@@ -1274,7 +1473,8 @@ static void adjacent_gate_split_core(
     double cutoff,
     int cutoff_mode,
     int max_bond,
-    int renorm
+    int renorm,
+    RunMPSTiming* timing = nullptr
 ) {
     const std::size_t left_ndim = left.shape.size();
     const std::size_t right_ndim = right.shape.size();
@@ -1292,6 +1492,7 @@ static void adjacent_gate_split_core(
     const std::size_t do_r = dj;
 
     // Step 1: Contract left @ right → temp (left_env, di, dj, right_env)
+    auto t_step1_start = std::chrono::high_resolution_clock::now();
     std::vector<std::complex<double>> temp(left_env * di * dj * right_env);
     {
         const std::complex<double> alpha = 1.0, beta = 0.0;
@@ -1310,120 +1511,214 @@ static void adjacent_gate_split_core(
             static_cast<int>(dj * right_env)
         );
     }
+    auto t_step1_end = std::chrono::high_resolution_clock::now();
 
     // Step 2: Apply gate → SVD input matrix (rows, cols)
-    // Replace 6-loop with two zgemm calls for much better performance.
-    //
-    // Computation: a[ol,oor,l,r] = sum_{il,ir} gate[ol,oor,il,ir] * temp[l,il,ir,r]
-    //
-    // Strategy: Reshape gate to (do_l*do_r, di*dj) = G
-    //           Reshape temp to (di*dj, left_env*right_env) = T
-    //           Then a_flat = G @ T gives (do_l*do_r, left_env*right_env)
-    //           Reshape + transpose to get (left_env*do_l, do_r*right_env)
+    // a[l, ol, oor, r] = sum_{il, ir} gate[ol, oor, il, ir] * temp[l, il, ir, r]
     const std::size_t rows = left_env * do_l;
     const std::size_t cols = do_r * right_env;
 
-    // G: (do_l*do_r, di*dj) — gate reshaped, row-major
-    // temp layout is (left_env, di, dj, right_env) row-major, so as matrix:
-    //   T: (di*dj, left_env*right_env) row-major
-    // a_interim: (do_l*do_r, left_env*right_env) row-major
-    // Then we need a: (left_env*do_l, do_r*right_env)
-    //   which is a transpose of (do_l*do_r, left_env*right_env) with block transpose
-
-    const std::size_t G_m = do_l * do_r;
-    const std::size_t G_n = di * dj;
-    const std::size_t T_m = di * dj;
-    const std::size_t T_n = left_env * right_env;
-
-    // First zgemm: a_interim = G @ T  (G_m × T_n)
-    std::vector<std::complex<double>> a_interim(G_m * T_n);
-    {
-        const std::complex<double> alpha = 1.0, beta = 0.0;
-        scipy_cblas_zgemm(
-            CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
-            static_cast<int>(G_m), static_cast<int>(T_n), static_cast<int>(G_n),
-            &alpha,
-            gate_data, static_cast<int>(G_n),    // gate row stride = di*dj
-            temp.data(), static_cast<int>(T_n),   // temp row stride = left_env*right_env
-            &beta,
-            a_interim.data(), static_cast<int>(T_n)  // output row stride
-        );
-    }
-
-    // Now a_interim is (do_l*do_r, left_env*right_env) = (do_l, do_r, left_env, right_env)
-    // We need a as (left_env, do_l, do_r, right_env) → reshape to (left_env*do_l, do_r*right_env)
-    // This is a block transpose: swap the (do_r, left_env) axes
-    // a_interim[s1] where s1 = (ol*do_r + oor) * (left_env*right_env) + (l*right_env + r)
-    // a[s2]        where s2 = (l*do_l + ol) * (do_r*right_env) + (oor*right_env + r)
-    // So we need a(l,ol,oor,r) = a_interim(ol,oor,l,r)
+    auto t_gate_start = std::chrono::high_resolution_clock::now();
     std::vector<std::complex<double>> a(rows * cols);
     for (std::size_t l = 0; l < left_env; ++l) {
-        for (std::size_t ol = 0; ol < do_l; ++ol) {
-            for (std::size_t oor = 0; oor < do_r; ++oor) {
-                const std::size_t src_base = (ol * do_r + oor) * T_n + l * right_env;
-                const std::size_t dst_base = (l * do_l + ol) * cols + oor * right_env;
-                for (std::size_t r = 0; r < right_env; ++r) {
-                    a[dst_base + r] = a_interim[src_base + r];
+        for (std::size_t r = 0; r < right_env; ++r) {
+            for (std::size_t ol = 0; ol < do_l; ++ol) {
+                const std::size_t row = l * do_l + ol;
+                for (std::size_t oor = 0; oor < do_r; ++oor) {
+                    const std::size_t col = oor * right_env + r;
+                    std::complex<double> acc = 0.0;
+                    for (std::size_t il = 0; il < di; ++il) {
+                        for (std::size_t ir = 0; ir < dj; ++ir) {
+                            acc += gate_data[(ol * do_r + oor) * di * dj + il * dj + ir]
+                                 * temp[(l * di + il) * (dj * right_env) + ir * right_env + r];
+                        }
+                    }
+                    a[row * cols + col] = acc;
+                }
+            }
+        }
+    }
+    auto t_gate_end = std::chrono::high_resolution_clock::now();
+
+    // Step 3: SVD with precheck optimization
+    // When absorb != 0 and keep == minmn (no truncation), use cheaper QR/LQ
+    // decomposition instead of full SVD. This is much faster for large matrices.
+    auto t_svd_start = std::chrono::high_resolution_clock::now();
+    const int m = static_cast<int>(rows);
+    const int n = static_cast<int>(cols);
+    const int minmn = std::min(m, n);
+    bool used_shortcut = false;
+
+    std::vector<double> s(minmn);
+    std::vector<std::complex<double>> u(rows * minmn);
+    std::vector<std::complex<double>> vh(static_cast<std::size_t>(minmn) * cols);
+
+    // Precheck: try values-only SVD to check if truncation is needed.
+    // Note: QR/LQ shortcut disabled — produces different numerical results than SVD.
+    // Keeping the values-only check for potential future use (e.g., to skip U/V computation).
+    if (false) {  // Disabled: QR/LQ shortcut not numerically equivalent to SVD for MPS
+        std::vector<std::complex<double>> a_copy = a;  // zgesdd overwrites input
+        std::vector<double> s_precheck(minmn);
+        const int precheck_info = scipy_LAPACKE_zgesdd(
+            LAPACK_ROW_MAJOR, 'N', m, n,
+            a_copy.data(), n, s_precheck.data(),
+            nullptr, 1, nullptr, 1
+        );
+        if (precheck_info == 0) {
+            const std::size_t keep_precheck = choose_keep(
+                s_precheck, cutoff, cutoff_mode, max_bond);
+            svd_profile_record(m, n, static_cast<int>(keep_precheck), minmn, max_bond);
+
+            if (keep_precheck == static_cast<std::size_t>(minmn)) {
+                // Full keep: use QR or LQ instead of full SVD
+                used_shortcut = true;
+
+                if (absorb == -1) {
+                    // LQ decomposition: A = LQ, absorb into left
+                    std::vector<std::complex<double>> tau(minmn);
+                    const int info_lq = scipy_LAPACKE_zgelqf(
+                        LAPACK_ROW_MAJOR, m, n, a.data(), n, tau.data());
+                    if (info_lq != 0) {
+                        throw std::runtime_error("zgelqf failed in gate_split, info="
+                                                 + std::to_string(info_lq));
+                    }
+                    // Left = L (m x minmn lower triangular)
+                    left.data.assign(rows * minmn, 0.0);
+                    for (int i = 0; i < m; ++i) {
+                        const int jmax = std::min(i, minmn - 1);
+                        for (int j = 0; j <= jmax; ++j) {
+                            left.data[static_cast<std::size_t>(i) * minmn + j] =
+                                a[static_cast<std::size_t>(i) * n + j];
+                        }
+                    }
+                    // Right = Q (minmn x n, from rows 0..minmn-1, then zunglq)
+                    right.data.assign(a.begin(),
+                                      a.begin() + static_cast<std::size_t>(minmn) * n);
+                    const int info_q = scipy_LAPACKE_zunglq(
+                        LAPACK_ROW_MAJOR, minmn, n, minmn,
+                        right.data.data(), n, tau.data());
+                    if (info_q != 0) {
+                        throw std::runtime_error("zunglq failed in gate_split, info="
+                                                 + std::to_string(info_q));
+                    }
+                } else {
+                    // QR decomposition: A = QR, absorb into right (absorb == 1)
+                    std::vector<std::complex<double>> tau(minmn);
+                    const int info_qr = scipy_LAPACKE_zgeqrf(
+                        LAPACK_ROW_MAJOR, m, n, a.data(), n, tau.data());
+                    if (info_qr != 0) {
+                        throw std::runtime_error("zgeqrf failed in gate_split, info="
+                                                 + std::to_string(info_qr));
+                    }
+                    // Right = R (minmn x n upper triangular)
+                    right.data.assign(static_cast<std::size_t>(minmn) * cols, 0.0);
+                    for (int i = 0; i < minmn; ++i) {
+                        for (int j = i; j < n; ++j) {
+                            right.data[static_cast<std::size_t>(i) * n + j] =
+                                a[static_cast<std::size_t>(i) * n + j];
+                        }
+                    }
+                    // Left = Q (m x minmn, then zungqr)
+                    left.data.assign(static_cast<std::size_t>(m) * minmn, 0.0);
+                    for (int i = 0; i < m; ++i) {
+                        for (int j = 0; j < minmn; ++j) {
+                            left.data[static_cast<std::size_t>(i) * minmn + j] =
+                                a[static_cast<std::size_t>(i) * n + j];
+                        }
+                    }
+                    const int info_q = scipy_LAPACKE_zungqr(
+                        LAPACK_ROW_MAJOR, m, minmn, minmn,
+                        left.data.data(), minmn, tau.data());
+                    if (info_q != 0) {
+                        throw std::runtime_error("zungqr failed in gate_split, info="
+                                                 + std::to_string(info_q));
+                    }
+                }
+
+                // Set shapes
+                const std::size_t keep = static_cast<std::size_t>(minmn);
+                left.shape.clear();
+                if (left_ndim == 3) left.shape = {left_env, do_l, keep};
+                else left.shape = {do_l, keep};
+                right.shape.clear();
+                if (right_ndim == 3) right.shape = {keep, do_r, right_env};
+                else right.shape = {keep, do_r};
+
+                if (timing) {
+                    timing->gate_count++;
+                    timing->max_m = std::max(timing->max_m, (long long)m);
+                    timing->max_n = std::max(timing->max_n, (long long)n);
+                    timing->max_minmn = std::max(timing->max_minmn, (long long)minmn);
                 }
             }
         }
     }
 
-    // Step 3: SVD
-    const int m = static_cast<int>(rows);
-    const int n = static_cast<int>(cols);
-    const int minmn = std::min(m, n);
-    std::vector<double> s(minmn);
-    std::vector<std::complex<double>> u(rows * minmn);
-    std::vector<std::complex<double>> vh(minmn * cols);
-    const int info = scipy_LAPACKE_zgesdd(
-        LAPACK_ROW_MAJOR, 'S', m, n, a.data(), n,
-        s.data(), u.data(), minmn, vh.data(), n
-    );
-    if (info != 0) {
-        throw std::runtime_error("zgesdd failed in adjacent_gate_split_core, info="
-                                 + std::to_string(info));
-    }
-
-    // Step 4: Truncate
-    const std::size_t keep = choose_keep(s, cutoff, cutoff_mode, max_bond);
-    svd_profile_record(m, n, static_cast<int>(keep), minmn, max_bond);
-
-    double old_norm = 0.0, new_norm = 0.0;
-    if (renorm != 0) {
-        for (double v : s) old_norm += std::pow(v, renorm);
-        for (std::size_t i = 0; i < keep; ++i) new_norm += std::pow(s[i], renorm);
-    }
-    const double scale = (renorm != 0 && new_norm > 0.0)
-        ? std::pow(old_norm / new_norm, 1.0 / renorm) : 1.0;
-
-    // Step 5: Build output tensors with absorb factors
-    // Left output: (left_env, do_l, keep) row-major
-    left.data.assign(left_env * do_l * keep, 0.0);
-    left.shape.clear();
-    if (left_ndim == 3) left.shape = {left_env, do_l, keep};
-    else left.shape = {do_l, keep};
-    for (std::size_t k = 0; k < keep; ++k) {
-        const double fl = (absorb == 0) ? std::sqrt(s[k] * scale) :
-                          (absorb == -1) ? s[k] * scale : 1.0;
-        const std::complex<double> f(fl);
-        for (std::size_t r = 0; r < rows; ++r) {
-            left.data[r * keep + k] = u[r * minmn + k] * f;
+    if (!used_shortcut) {
+        // Full SVD path
+        const int info = scipy_LAPACKE_zgesdd(
+            LAPACK_ROW_MAJOR, 'S', m, n, a.data(), n,
+            s.data(), u.data(), minmn, vh.data(), n
+        );
+        if (info != 0) {
+            throw std::runtime_error("zgesdd failed in adjacent_gate_split_core, info="
+                                     + std::to_string(info));
         }
-    }
+        auto t_svd_end = std::chrono::high_resolution_clock::now();
 
-    // Right output: (keep, do_r, right_env) row-major
-    right.data.assign(keep * do_r * right_env, 0.0);
-    right.shape.clear();
-    if (right_ndim == 3) right.shape = {keep, do_r, right_env};
-    else right.shape = {keep, do_r};
-    for (std::size_t k = 0; k < keep; ++k) {
-        const double fr = (absorb == 0) ? std::sqrt(s[k] * scale) :
-                          (absorb == 1) ? s[k] * scale : 1.0;
-        const std::complex<double> f(fr);
-        for (std::size_t c = 0; c < cols; ++c) {
-            right.data[k * cols + c] = vh[k * cols + c] * f;
+        // Step 4: Truncate
+        const std::size_t keep = choose_keep(s, cutoff, cutoff_mode, max_bond);
+        svd_profile_record(m, n, static_cast<int>(keep), minmn, max_bond);
+
+        double old_norm = 0.0, new_norm = 0.0;
+        if (renorm != 0) {
+            for (double v : s) old_norm += std::pow(v, renorm);
+            for (std::size_t i = 0; i < keep; ++i) new_norm += std::pow(s[i], renorm);
         }
+        const double scale = (renorm != 0 && new_norm > 0.0)
+            ? std::pow(old_norm / new_norm, 1.0 / renorm) : 1.0;
+
+        // Step 5: Build output tensors with absorb factors
+        // Left output: (left_env, do_l, keep) row-major
+        left.data.assign(left_env * do_l * keep, 0.0);
+        left.shape.clear();
+        if (left_ndim == 3) left.shape = {left_env, do_l, keep};
+        else left.shape = {do_l, keep};
+        for (std::size_t k = 0; k < keep; ++k) {
+            const double fl = (absorb == 0) ? std::sqrt(s[k] * scale) :
+                              (absorb == -1) ? s[k] * scale : 1.0;
+            const std::complex<double> f(fl);
+            for (std::size_t r = 0; r < rows; ++r) {
+                left.data[r * keep + k] = u[r * minmn + k] * f;
+            }
+        }
+
+        // Right output: (keep, do_r, right_env) row-major
+        right.data.assign(keep * do_r * right_env, 0.0);
+        right.shape.clear();
+        if (right_ndim == 3) right.shape = {keep, do_r, right_env};
+        else right.shape = {keep, do_r};
+        for (std::size_t k = 0; k < keep; ++k) {
+            const double fr = (absorb == 0) ? std::sqrt(s[k] * scale) :
+                              (absorb == 1) ? s[k] * scale : 1.0;
+            const std::complex<double> f(fr);
+            for (std::size_t c = 0; c < cols; ++c) {
+                right.data[k * cols + c] = vh[k * cols + c] * f;
+            }
+        }
+    } // end if (!used_shortcut)
+
+    // Accumulate timing
+    if (timing) {
+        timing->gate_count++;
+        timing->t_gemm1 += std::chrono::duration<double>(t_step1_end - t_step1_start).count();
+        timing->t_gemm2 += std::chrono::duration<double>(t_gate_start - t_step1_end).count();
+        timing->t_transpose += std::chrono::duration<double>(t_gate_end - t_gate_start).count();
+        auto t_now = std::chrono::high_resolution_clock::now();
+        timing->t_svd += std::chrono::duration<double>(t_now - t_svd_start).count();
+        if (m > timing->max_m) timing->max_m = m;
+        if (n > timing->max_n) timing->max_n = n;
+        if (minmn > timing->max_minmn) timing->max_minmn = minmn;
     }
 }
 
@@ -1432,6 +1727,7 @@ static void adjacent_gate_split_core(
 //         gate_matrices = list of gate numpy arrays (do_l, do_r, di, dj)
 //         gate_sites = list of [i, j] pairs (i and j must be adjacent)
 //         absorb, cutoff, cutoff_mode, max_bond, renorm = SVD params
+// Output: updated tensor_chain as list of numpy arrays
 // Output: updated tensor_chain as list of numpy arrays
 py::list run_mps_gates(
     py::list tensor_chain,
@@ -1444,6 +1740,7 @@ py::list run_mps_gates(
     int renorm
 ) {
     // Phase 1: Extract all data (GIL held)
+    auto t_p1_start = std::chrono::high_resolution_clock::now();
     const std::size_t n_sites = py::len(tensor_chain);
     const std::size_t n_gates = py::len(gate_matrices);
     std::vector<MPSTensor> chain(n_sites);
@@ -1501,7 +1798,8 @@ py::list run_mps_gates(
                 adjacent_gate_split_core(
                     chain[si], chain[sj],
                     gates[g].data(),
-                    absorb, cutoff, cutoff_mode, max_bond, renorm
+                    absorb, cutoff, cutoff_mode, max_bond, renorm,
+                    &g_run_mps_timing
                 );
             }
         }
@@ -1516,16 +1814,840 @@ py::list run_mps_gates(
             adjacent_gate_split_core(
                 chain[si], chain[sj],
                 gates[g].data(),
-                absorb, cutoff, cutoff_mode, max_bond, renorm
+                absorb, cutoff, cutoff_mode, max_bond, renorm,
+                &g_run_mps_timing
             );
         }
     }
 
     // Phase 3: Convert back to numpy (GIL held)
+    auto t_p3_start = std::chrono::high_resolution_clock::now();
     py::list result;
     for (std::size_t i = 0; i < n_sites; ++i) {
         result.append(py::array_t<std::complex<double>>(
             chain[i].shape, chain[i].data.data()));
+    }
+    g_run_mps_timing.t_phase3_copy += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_p3_start).count();
+    g_run_mps_timing.call_count++;
+    return result;
+}
+
+// ----------------------------------------------------------------
+// Helper: canonicalize bond between chain[site] and chain[site+1]
+// Equivalent to Python's tensor_canonize_bond(T1, T2, absorb="right")
+// Makes chain[site] isometric via QR, absorbs R into chain[site+1].
+// Handles 2D boundary tensors (left_end, right_end).
+// ----------------------------------------------------------------
+static void canonize_bond_mps(std::vector<MPSTensor>& chain, std::size_t site) {
+    auto& left = chain[site];
+    auto& right = chain[site + 1];
+
+    // Determine dimensions for left tensor
+    // left layout: (left_env, phys, bond) or (phys, bond) for left_end
+    const std::size_t left_ndim = left.shape.size();
+    const std::size_t left_env = (left_ndim == 3) ? left.shape[0] : 1;
+    const std::size_t left_phys = left.shape[left_ndim - 2];
+    const std::size_t bond = left.shape[left_ndim - 1];
+
+    // right layout: (bond, phys, right_env) or (bond, phys) for right_end
+    const std::size_t right_ndim = right.shape.size();
+    const std::size_t right_phys = right.shape[1];
+    const std::size_t right_env = (right_ndim == 3) ? right.shape[2] : 1;
+
+    const int m = static_cast<int>(left_env * left_phys);
+    const int n = static_cast<int>(bond);
+    const int minmn = std::min(m, n);
+    if (minmn == 0) return;
+
+    // QR of left reshaped as (m, n)
+    std::vector<std::complex<double>> tau(minmn);
+    int info_qr = scipy_LAPACKE_zgeqrf(
+        LAPACK_ROW_MAJOR, m, n, left.data.data(), n, tau.data()
+    );
+    if (info_qr != 0) return;
+
+    // Extract R (minmn × n upper triangular)
+    std::vector<std::complex<double>> R(static_cast<std::size_t>(minmn) * n, 0.0);
+    for (int i = 0; i < minmn; ++i)
+        for (int j = i; j < n; ++j)
+            R[static_cast<std::size_t>(i) * n + j] =
+                left.data[static_cast<std::size_t>(i) * n + j];
+
+    // Form Q
+    std::vector<std::complex<double>> Q_work(static_cast<std::size_t>(m) * minmn);
+    for (int i = 0; i < m; ++i)
+        for (int j = 0; j < minmn; ++j)
+            Q_work[static_cast<std::size_t>(i) * minmn + j] =
+                left.data[static_cast<std::size_t>(i) * n + j];
+    scipy_LAPACKE_zungqr(LAPACK_ROW_MAJOR, m, minmn, minmn,
+                          Q_work.data(), minmn, tau.data());
+
+    // Update left tensor
+    left.data = std::move(Q_work);
+    if (left_ndim == 3) {
+        left.shape = {static_cast<py::ssize_t>(left_env),
+                      static_cast<py::ssize_t>(left_phys),
+                      static_cast<py::ssize_t>(minmn)};
+    } else {
+        left.shape = {static_cast<py::ssize_t>(left_phys),
+                      static_cast<py::ssize_t>(minmn)};
+    }
+
+    // Multiply R × right → new_right
+    const int right_cols = static_cast<int>(right_phys * right_env);
+    std::vector<std::complex<double>> new_right(static_cast<std::size_t>(minmn) * right_phys * right_env);
+    const std::complex<double> alpha = 1.0, beta = 0.0;
+    scipy_cblas_zgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
+                      minmn, right_cols, n, &alpha,
+                      R.data(), n, right.data.data(), right_cols,
+                      &beta, new_right.data(), right_cols);
+
+    right.data = std::move(new_right);
+    if (right_ndim == 3) {
+        right.shape = {static_cast<py::ssize_t>(minmn),
+                       static_cast<py::ssize_t>(right_phys),
+                       static_cast<py::ssize_t>(right_env)};
+    } else {
+        right.shape = {static_cast<py::ssize_t>(minmn),
+                       static_cast<py::ssize_t>(right_phys)};
+    }
+}
+
+// ----------------------------------------------------------------
+// Helper: right canonize site i — makes site[i] right-isometric
+// Equivalent to Python's right_canonize_site(i):
+//   tl, tr = self[i-1], self[i]
+//   tensor_canonize_bond(tr, tl)  — note: tr is T1, tl is T2
+// This does QR on site[i] (reshaped as matrix), absorbs R into site[i-1].
+// For site[i] layout (left_bond, phys, right_bond):
+//   Reshape as (left_bond, phys*right_bond), do LQ decomposition
+//   site[i] ← Q (right-isometric), site[i-1] absorbs L factor
+// Actually: Python calls tensor_canonize_bond(tr, tl) which splits tr by its
+// left indices and absorbs R into tl. For site[i] with shape (lb, p, rb):
+//   left indices = left_bond (bond to site[i-1])
+//   split: QR(site[i] reshaped as (lb, p*rb)) → Q(lb, minmn), R(minmn, p*rb)
+//   site[i] ← Q reshaped to (lb, minmn) — wait, that's wrong for right canonize
+//
+// Actually: tensor_canonize_bond(tr, tl) splits tr using left indices (bond to tl)
+// So for tr = site[i] with inds (bond_left, phys, bond_right):
+//   left_ix = bond_left (the bond connecting to tl=site[i-1])
+//   lix = left indices of tr = {bond_left}
+//   tr.split(lix) → QR decompose the matrix formed by grouping lix
+//   M = tr reshaped as (lb, p*rb) → QR → Q(lb, minmn), R(minmn, p*rb)
+//   new_tr = Q reshaped (lb, minmn)... but we need to handle ndim
+//   tl = site[i-1] absorbs R: new_tl = tl × R
+//
+// But wait — that makes site[i] have shape (lb, minmn) which changes its ndim.
+// Actually Python's tensor_canonize_bond does:
+//   new_T1 = Q part (left indices × minmn), new_T2 = R × T2
+// For site[i] (tr): left ix = {bond_left}, so split produces (bond_left, minmn)
+// That's only 2D — but Python keeps it as a tensor with bond_left and the new bond
+// Then site[i-1] (tl) gets R multiplied in: site[i-1] × R → new site[i-1]
+//
+// For MPS tensors this is simpler: we just do QR on site[i] and absorb R into site[i-1]
+// site[i]: (lb, phys, rb) → reshape (lb, phys*rb) → QR → Q(lb, k), R(k, phys*rb)
+// site[i] ← Q reshaped (lb, k) — but this loses the phys and rb dims!
+//
+// Hmm, that can't be right. Let me re-examine.
+// In Python: tensor_canonize_bond(tr, tl) — tr and tl share a bond index.
+// The split is: tr.split(left_indices=left_ix_of_tr) where left_ix = bond to tl
+// This reshapes tr into (left_env*phys, right_env) or similar, then QR splits it.
+// For site[i] shape (lb, phys, rb): the bond to site[i-1] is axis 0 (lb)
+// left_ix = {bond at axis 0}, remaining ix = {phys, rb}
+// Reshape: (lb, phys*rb) → QR → Q(lb, k), R(k, phys*rb)
+// new site[i] = Q reshaped to (lb, k) → but that's only 2D for a 3D tensor
+//
+// Actually in Python the tensor keeps its indices, just the bond dimension changes.
+// Q(lb, k) would be reshaped as (lb, k) — a 2D tensor. That means site[i] goes from
+// (lb, phys, rb) to (lb, k). That doesn't make sense for an MPS tensor.
+//
+// Let me re-read Python more carefully:
+// right_canonize_site(i): tl, tr = self[i-1], self[i]; tensor_canonize_bond(tr, tl)
+// tensor_canonize_bond(T1, T2): shared bond between T1 and T2
+//   lix = T1's indices that are NOT the shared bond — "left" indices of T1
+//   T1.split(lix) → QR → new_T1 has indices (*lix, new_bond), R has (new_bond, *remaining)
+//   T2 absorbs R
+//
+// For right_canonize_site(i):
+//   T1 = site[i], T2 = site[i-1]
+//   shared bond = bond between site[i-1] and site[i], which is site[i]'s axis 0
+//   lix = site[i]'s indices minus the shared bond = {phys, right_bond}
+//   So: reshape site[i] as (phys*right_bond, left_bond) — group lix on the left
+//   QR: M(phys*rb, lb) = Q(phys*rb, k) × R(k, lb)
+//   new site[i] = Q reshaped to (phys, rb, k) — 3D, indices (phys, rb, new_bond)
+//   R(k, lb) absorbed into site[i-1]: new site[i-1] = R × site[i-1]
+//
+// Wait, but the standard layout for site[i] is (left_bond, phys, right_bond).
+// The shared bond with site[i-1] is left_bond (axis 0).
+// lix = {phys (axis 1), right_bond (axis 2)}
+// Reshape: (phys*rb, lb) — rows = product of lix dims, cols = bond dim
+// QR: Q(phys*rb, k), R(k, lb)
+// new site[i] = Q → reshape to (k, phys, rb)... no wait
+//
+// Let me think about this differently. In tensor_canonize_bond:
+//   lix are the "left" split indices of T1
+//   T1.split(lix, method='qr') groups lix as left and rest as right
+//   M = T1 grouped as (product(lix_dims), product(rest_dims))
+//   QR(M) → Q(product(lix_dims), k), R(k, product(rest_dims))
+//   new_T1 has shape (*lix_dims, k)
+//   R gets absorbed into T2
+//
+// For right_canonize_site(i): T1=site[i], T2=site[i-1]
+//   shared_bond = left_bond of site[i] (axis 0)
+//   lix = {phys (axis 1), right_bond (axis 2)}
+//   rest = {left_bond (axis 0)} — the shared bond
+//   M = (phys*rb, lb) — rows by lix, cols by rest
+//   QR: Q(phys*rb, k), R(k, lb)
+//   new site[i] = Q reshaped to (phys, rb, k) — but standard layout is (lb, phys, rb)
+//
+// Hmm, the index ordering matters. Actually in Python the tensor keeps its
+// index structure, so new_T1 has indices (*lix, new_bond) = (phys, right_bond, new_bond)
+// and T2 absorbs R along its bond to T1.
+//
+// For MPS in C++, we need to be careful about the layout.
+// After right_canonize, site[i] should have layout compatible with standard MPS.
+// But the physical and bond indices get reordered.
+//
+// Actually, for the MPS tensors in our C++ code, the layout is fixed:
+// site[i]: (left_bond, phys, right_bond) for interior, or (phys, right_bond) for left_end
+// The QR split changes bond dimensions but preserves the physical dimension.
+//
+// For right canonize of site[i], the key operation is:
+// Split site[i] between its left bond and (phys, right_bond):
+//   M = reshape site[i] as (lb, phys*rb) → transpose to (phys*rb, lb)
+//   LQ: M = L × Q where L is (phys*rb, k) lower triangular, Q is (k, lb) unitary
+//   Wait, that's LQ not QR.
+//
+// Actually, the simplest approach: just do what Python does.
+// Python calls tensor_canonize_bond(tr=site[i], tl=site[i-1])
+// tensor_canonize_bond(T1, T2, absorb="right"):
+//   bond_ix = T1 ∩ T2 (shared bond index)
+//   lix = T1 indices - bond_ix
+//   T1_left = T1.fuse(lix) → matrix rows
+//   T1_right = T1.fuse(others={bond_ix}) → matrix cols
+//   M = (rows, cols) = (prod(lix_dims), bond_dim)
+//   QR(M) → Q(rows, k), R(k, cols)
+//   new_T1 = Q.unfuse(lix + new_bond)
+//   T2 absorbs R along the shared bond
+//
+// For site[i] (lb, phys, rb), bond to site[i-1] is axis 0 (lb):
+//   lix = {axis 1 (phys), axis 2 (rb)}
+//   M = (phys*rb, lb)
+//   QR: Q(phys*rb, k), R(k, lb)
+//   new site[i] has indices (phys, rb, k) → but standard is (lb, phys, rb)!
+//   This means the layout CHANGES. After right canonize, site[i] is (phys, rb, k)
+//   where k is the new left bond dimension.
+//   site[i-1] absorbs R(k, lb): site[i-1] was (ll, pl, lb) → R × site[i-1]
+//   R(k, lb) × site[i-1]_reshaped(lb, pl*rl) → (k, pl*rl) → (k, pl, rl)
+//
+// Hmm this changes site[i]'s layout from (lb, phys, rb) to (phys, rb, k).
+// That's problematic because subsequent operations expect (lb, phys, rb).
+//
+// WAIT — I think I'm overcomplicating this. In Python, the tensors have named
+// indices, so the layout doesn't matter as long as indices are tracked.
+// In C++, we have fixed positional layouts.
+//
+// Let me reconsider. For our MPS:
+// canonize_bond_mps(chain, site) = left_canonize_site(site):
+//   QR on chain[site] reshaped as (left_env*phys, bond) → Q, R
+//   chain[site] ← Q, chain[site+1] ← R × chain[site+1]
+//   Layout preserved: chain[site] stays (left_env, phys, k), chain[site+1] stays (k, phys2, right_env)
+//
+// For right_canonize, we want the REVERSE:
+//   Make chain[site] right-isometric by absorbing into chain[site-1]
+//   chain[site] shape (lb, phys, rb): split between (lb) and (phys, rb)
+//   Reshape as (lb, phys*rb) → do LQ (not QR)
+//   L(lb, k) × Q(k, phys*rb)
+//   chain[site] ← Q reshaped as (k, phys, rb)
+//   chain[site-1] ← chain[site-1] × L → (ll, pl, lb) × (lb, k) → (ll, pl, k)
+//
+// This preserves layout! chain[site] goes from (lb, phys, rb) to (k, phys, rb),
+// chain[site-1] goes from (ll, pl, lb) to (ll, pl, k).
+// The left bond dimension may shrink if lb > phys*rb, or stay if lb <= phys*rb.
+// ----------------------------------------------------------------
+static void right_canonize_site_mps(std::vector<MPSTensor>& chain, std::size_t site) {
+    // site must be >= 1
+    auto& ts = chain[site];
+    auto& left = chain[site - 1];
+
+    // ts layout: (lb, phys, rb) for interior, or (phys, rb) for right_end
+    const std::size_t ts_ndim = ts.shape.size();
+    std::size_t lb, phys, rb;
+    if (ts_ndim == 3) {
+        lb = ts.shape[0]; phys = ts.shape[1]; rb = ts.shape[2];
+    } else {
+        // right_end: (phys, rb) — lb=1
+        lb = 1; phys = ts.shape[0]; rb = ts.shape[1];
+    }
+
+    // left layout: (ll, pl, lb) for interior, or (pl, lb) for left_end
+    const std::size_t left_ndim = left.shape.size();
+    const std::size_t left_last = left.shape[left_ndim - 1];  // should == lb
+
+    // LQ decomposition of ts reshaped as (lb, phys*rb)
+    const int m = static_cast<int>(lb);
+    const int n = static_cast<int>(phys * rb);
+    const int minmn = std::min(m, n);
+    if (minmn == 0) return;
+
+    // ts data is already row-major (lb, phys*rb)
+    // LQ: A = L × Q
+    // zgelqf computes LQ factorization: A = L × Q
+    // Then zunglq forms the explicit Q matrix
+    std::vector<std::complex<double>> tau_lq(minmn);
+    int info_lq = scipy_LAPACKE_zgelqf(
+        LAPACK_ROW_MAJOR, m, n, ts.data.data(), n, tau_lq.data()
+    );
+    if (info_lq != 0) return;
+
+    // Extract L: (m × minmn) lower trapezoidal from ts
+    // After zgelqf, L is stored in the lower triangle and Q in the upper
+    // For row-major: L(i,j) for j <= i is in ts[i*n + j]
+    std::vector<std::complex<double>> L(static_cast<std::size_t>(m) * minmn, 0.0);
+    for (int i = 0; i < m; ++i) {
+        int j_max = std::min(i + 1, minmn);
+        for (int j = 0; j < j_max; ++j)
+            L[static_cast<std::size_t>(i) * minmn + j] =
+                ts.data[static_cast<std::size_t>(i) * n + j];
+    }
+
+    // Form explicit Q from the LQ factorization
+    // Q is (minmn, n)
+    std::vector<std::complex<double>> Q_work(static_cast<std::size_t>(minmn) * n);
+    // Copy the relevant part for zunglq
+    for (int i = 0; i < minmn; ++i)
+        for (int j = 0; j < n; ++j)
+            Q_work[static_cast<std::size_t>(i) * n + j] =
+                ts.data[static_cast<std::size_t>(i) * n + j];
+    scipy_LAPACKE_zunglq(LAPACK_ROW_MAJOR, minmn, n, minmn,
+                          Q_work.data(), n, tau_lq.data());
+
+    // Update ts: Q reshaped to (k=minmn, phys, rb) or (phys, rb) for right_end case
+    // Actually ts was (lb, phys, rb) → now (minmn, phys, rb)
+    // But Q is (minmn, phys*rb), so reshape:
+    ts.data = std::move(Q_work);
+    if (ts_ndim == 3) {
+        ts.shape = {static_cast<py::ssize_t>(minmn),
+                    static_cast<py::ssize_t>(phys),
+                    static_cast<py::ssize_t>(rb)};
+    } else {
+        // right_end was (phys, rb) with lb=1, now could be (1, phys, rb) or (minmn, phys, rb)
+        // For right_end with lb=1, minmn = min(1, phys*rb) = 1
+        // Keep as (phys, rb) — the minmn=1 factor gets absorbed
+        // Actually Q is (1, phys*rb), which should be (phys, rb) reshaped
+        // No — Q is (minmn, n) = (1, phys*rb). For right_end, we want (phys, rb).
+        // Since minmn=1, we can just keep (1, phys*rb) as phys, rb... no
+        // The layout for right_end is (phys, rb). After LQ with m=1:
+        // L is (1,1), Q is (1, phys*rb). site should be Q reshaped as (phys, rb)?
+        // No — Q is (1, phys*rb) but the new left bond is minmn=1.
+        // So ts = (1, phys, rb) — but we started with 2D (phys, rb).
+        // For consistency, keep 2D: Q data is (1, phys*rb), first dim is trivially 1
+        ts.shape = {static_cast<py::ssize_t>(phys),
+                    static_cast<py::ssize_t>(rb)};
+        // Data is already in (1, phys*rb) layout which equals (phys*rb) = (phys, rb) flattened
+    }
+
+    // Update left: left × L → new_left
+    // left is (..., left_last) where left_last = lb
+    // L is (lb, minmn) — wait, L is (m, minmn) = (lb, minmn)
+    // new_left = left_reshaped × L: (ll*pl, lb) × (lb, minmn) → (ll*pl, minmn)
+    const std::size_t left_rows = left.data.size() / left_last;
+    const int left_cols_new = minmn;
+    std::vector<std::complex<double>> new_left(left_rows * minmn);
+    const std::complex<double> alpha = 1.0, beta = 0.0;
+    scipy_cblas_zgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
+                      static_cast<int>(left_rows), left_cols_new,
+                      static_cast<int>(left_last), &alpha,
+                      left.data.data(), static_cast<int>(left_last),
+                      L.data(), minmn,
+                      &beta, new_left.data(), left_cols_new);
+
+    left.data = std::move(new_left);
+    left.shape[left_ndim - 1] = static_cast<py::ssize_t>(minmn);
+}
+
+// ----------------------------------------------------------------
+// Shift orthogonality center from (cur_min..cur_max) to cover (target_min..target_max)
+// Equivalent to Python's canonicalize(where, cur_orthog, info)
+// When target is already within current center, skip unnecessary moves.
+// ----------------------------------------------------------------
+static void canonicalize_to_sites(
+    std::vector<MPSTensor>& chain, int n_sites,
+    int target_min, int target_max,
+    int& cur_min, int& cur_max
+) {
+    // Clamp target to valid range
+    target_min = std::max(0, std::min(target_min, n_sites - 1));
+    target_max = std::max(target_min, std::min(target_max, n_sites - 1));
+
+    // Shrink from left if needed: cur_min → target_min
+    if (target_min > cur_min) {
+        for (int s = cur_min; s < target_min; ++s) {
+            canonize_bond_mps(chain, static_cast<std::size_t>(s));
+        }
+        cur_min = target_min;
+    }
+
+    // Shrink from right if needed: cur_max → target_max
+    if (target_max < cur_max) {
+        for (int s = cur_max; s > target_max; --s) {
+            if (s <= cur_min) break;
+            right_canonize_site_mps(chain, static_cast<std::size_t>(s));
+        }
+        cur_max = target_max;
+    }
+
+    // Expand left if needed: cur_min → target_min
+    if (target_min < cur_min) {
+        for (int s = cur_min - 1; s >= target_min; --s) {
+            right_canonize_site_mps(chain, static_cast<std::size_t>(s + 1));
+        }
+        cur_min = target_min;
+    }
+
+    // Expand right if needed: cur_max → target_max
+    if (target_max > cur_max) {
+        for (int s = cur_max; s < target_max; ++s) {
+            canonize_bond_mps(chain, static_cast<std::size_t>(s));
+        }
+        cur_max = target_max;
+    }
+}
+
+// ----------------------------------------------------------------
+// Helper: swap adjacent sites with canonicalization
+// Equivalent to Python's canonicalize_((i,j)) + adjacent_swap_split
+// Swaps physical indices of chain[site] and chain[site+1]
+// ----------------------------------------------------------------
+static void swap_adjacent_with_canon(
+    std::vector<MPSTensor>& chain, std::size_t site,
+    int absorb, double cutoff, int cutoff_mode, int max_bond, int renorm,
+    bool do_canon = true
+) {
+    // Optionally canonicalize the bond first
+    if (do_canon) canonize_bond_mps(chain, site);
+
+    auto& left = chain[site];
+    auto& right = chain[site + 1];
+
+    // Dimensions after canonization
+    const std::size_t left_ndim = left.shape.size();
+    const std::size_t left_env = (left_ndim == 3) ? left.shape[0] : 1;
+    const std::size_t left_phys = left.shape[left_ndim - 2];
+    const std::size_t bond = left.shape[left_ndim - 1];
+    const std::size_t right_ndim = right.shape.size();
+    const std::size_t right_phys = right.shape[1];
+    const std::size_t right_env = (right_ndim == 3) ? right.shape[2] : 1;
+
+    // Contract left × right → temp (left_env, left_phys, right_phys, right_env)
+    const std::complex<double> alpha_c = 1.0, beta_c = 0.0;
+    std::vector<std::complex<double>> temp(left_env * left_phys * right_phys * right_env);
+    scipy_cblas_zgemm(
+        CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
+        static_cast<int>(left_env * left_phys),
+        static_cast<int>(right_phys * right_env),
+        static_cast<int>(bond),
+        &alpha_c, left.data.data(), static_cast<int>(bond),
+        right.data.data(), static_cast<int>(right_phys * right_env),
+        &beta_c, temp.data(), static_cast<int>(right_phys * right_env)
+    );
+
+    // Reshape as swap matrix: (left_env*right_phys, left_phys*right_env)
+    // Swap physical indices: temp[l, il, ir, r] → matrix[l*right_phys+ir, il*right_env+r]
+    const std::size_t rows = left_env * right_phys;
+    const std::size_t cols = left_phys * right_env;
+    std::vector<std::complex<double>> mat(rows * cols);
+    for (std::size_t l = 0; l < left_env; ++l)
+        for (std::size_t il = 0; il < left_phys; ++il)
+            for (std::size_t ir = 0; ir < right_phys; ++ir)
+                for (std::size_t r = 0; r < right_env; ++r)
+                    mat[(l * right_phys + ir) * cols + il * right_env + r] =
+                        temp[(l * left_phys + il) * (right_phys * right_env) + ir * right_env + r];
+
+    // Split matrix
+    auto lr = split_matrix_to_pair_result(
+        mat, static_cast<int>(rows), static_cast<int>(cols),
+        {static_cast<py::ssize_t>(left_env), static_cast<py::ssize_t>(right_phys)},
+        {static_cast<py::ssize_t>(left_phys), static_cast<py::ssize_t>(right_env)},
+        absorb, cutoff, cutoff_mode, max_bond, renorm,
+        nullptr, false, false, false
+    );
+
+    // Update left tensor (swapped: now has right_phys)
+    left.data = std::move(lr.left_data);
+    if (left_ndim == 3) {
+        left.shape = lr.left_shape;  // {left_env, right_phys, keep}
+    } else {
+        left.shape = {lr.left_shape[1], lr.left_shape[2]};  // {right_phys, keep}
+    }
+
+    // Update right tensor (swapped: now has left_phys)
+    right.data = std::move(lr.right_data);
+    if (right_ndim == 3) {
+        right.shape = lr.right_shape;  // {keep, left_phys, right_env}
+    } else {
+        right.shape = {lr.right_shape[0], lr.right_shape[1]};  // {keep, left_phys}
+    }
+}
+
+// ----------------------------------------------------------------
+// Helper: apply a 2-qubit gate on non-adjacent sites (i < j)
+// Performs: forward swaps (j→i+1), gate, backward swaps
+// Matches long_range_gate_split approach: no per-swap QR, just SVD truncation.
+// Only canonicalizes once before the gate step (canonize_bond_left).
+// ----------------------------------------------------------------
+static void apply_long_range_gate_on_chain(
+    std::vector<MPSTensor>& chain, int n_sites,
+    const std::vector<std::complex<double>>& gate_data,
+    int i, int j,
+    int absorb_gate,
+    double cutoff, int cutoff_mode, int max_bond, int renorm
+) {
+    // Forward swaps: absorb=-1 ("left") — matches Python's _prepare_swap_chain for moving left
+    // Backward swaps: absorb=1 ("right") — matches Python's _prepare_swap_chain for moving right
+    const int absorb_forward = -1;   // left
+    const int absorb_backward = 1;   // right
+    const std::complex<double> alpha = 1.0, beta_c = 0.0;
+    const int nsub = j - i + 1;  // number of tensors in sub-chain
+
+    // --- Forward swap loop: swap from (j-1,j) down to (i,i+1) ---
+    for (int pos = j - 1; pos >= i + 1; --pos) {
+        // Canonicalize bond before swap (like Python's canonicalize_((pos, pos+1)))
+        canonize_bond_mps(chain, static_cast<std::size_t>(pos));
+
+        auto& left = chain[pos];
+        auto& right = chain[pos + 1];
+
+        const std::size_t dl = (left.shape.size() == 3) ? left.shape[0] : 1;
+        const std::size_t pl = left.shape[left.shape.size() - 2];
+        const std::size_t bond = left.shape[left.shape.size() - 1];
+        const std::size_t pr = right.shape[1];
+        const std::size_t dr = (right.shape.size() == 3) ? right.shape[2] : 1;
+
+        // Contract left × right → temp
+        std::vector<std::complex<double>> temp(dl * pl * pr * dr);
+        scipy_cblas_zgemm(
+            CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
+            static_cast<int>(dl * pl), static_cast<int>(pr * dr),
+            static_cast<int>(bond),
+            &alpha, left.data.data(), static_cast<int>(bond),
+            right.data.data(), static_cast<int>(pr * dr),
+            &beta_c, temp.data(), static_cast<int>(pr * dr)
+        );
+
+        // Swap physical indices: reshape as (dl*pr, pl*dr)
+        const std::size_t rows = dl * pr;
+        const std::size_t cols = pl * dr;
+        std::vector<std::complex<double>> mat(rows * cols);
+        for (std::size_t l = 0; l < dl; ++l)
+            for (std::size_t il = 0; il < pl; ++il)
+                for (std::size_t ir = 0; ir < pr; ++ir)
+                    for (std::size_t r = 0; r < dr; ++r)
+                        mat[(l * pr + ir) * cols + il * dr + r] =
+                            temp[(l * pl + il) * (pr * dr) + ir * dr + r];
+
+        // SVD split
+        auto lr = split_matrix_to_pair_result(
+            mat, static_cast<int>(rows), static_cast<int>(cols),
+            {static_cast<py::ssize_t>(dl), static_cast<py::ssize_t>(pr)},
+            {static_cast<py::ssize_t>(pl), static_cast<py::ssize_t>(dr)},
+            absorb_forward, cutoff, cutoff_mode, max_bond, renorm,
+            nullptr, false, false, false
+        );
+
+        // Write back
+        const std::size_t left_ndim = left.shape.size();
+        left.data = std::move(lr.left_data);
+        if (left_ndim == 3) left.shape = lr.left_shape;
+        else left.shape = {lr.left_shape[1], lr.left_shape[2]};
+
+        const std::size_t right_ndim = right.shape.size();
+        right.data = std::move(lr.right_data);
+        if (right_ndim == 3) right.shape = lr.right_shape;
+        else right.shape = {lr.right_shape[0], lr.right_shape[1]};
+    }
+
+    // --- Canonicalize gate pair before gate step ---
+    {
+        auto& left = chain[i];
+        auto& right = chain[i + 1];
+        // QR of left, absorb R into right (canonize_bond_left for MPSTensor)
+        const std::size_t left_ndim = left.shape.size();
+        const std::size_t left_env = (left_ndim == 3) ? left.shape[0] : 1;
+        const std::size_t left_phys = left.shape[left_ndim - 2];
+        const std::size_t bond = left.shape[left_ndim - 1];
+        const std::size_t right_ndim = right.shape.size();
+        const std::size_t right_phys = right.shape[1];
+        const std::size_t right_env = (right_ndim == 3) ? right.shape[2] : 1;
+        const int m = static_cast<int>(left_env * left_phys);
+        const int n = static_cast<int>(bond);
+        const int minmn = std::min(m, n);
+        if (minmn > 0) {
+            std::vector<std::complex<double>> tau(minmn);
+            scipy_LAPACKE_zgeqrf(LAPACK_ROW_MAJOR, m, n, left.data.data(), n, tau.data());
+            std::vector<std::complex<double>> R(static_cast<std::size_t>(minmn) * n, 0.0);
+            for (int ii = 0; ii < minmn; ++ii)
+                for (int jj = ii; jj < n; ++jj)
+                    R[static_cast<std::size_t>(ii) * n + jj] = left.data[static_cast<std::size_t>(ii) * n + jj];
+            std::vector<std::complex<double>> Q_work(static_cast<std::size_t>(m) * minmn);
+            for (int ii = 0; ii < m; ++ii)
+                for (int jj = 0; jj < minmn; ++jj)
+                    Q_work[static_cast<std::size_t>(ii) * minmn + jj] = left.data[static_cast<std::size_t>(ii) * n + jj];
+            scipy_LAPACKE_zungqr(LAPACK_ROW_MAJOR, m, minmn, minmn, Q_work.data(), minmn, tau.data());
+            left.data = std::move(Q_work);
+            if (left_ndim == 3) left.shape = {static_cast<py::ssize_t>(left_env), static_cast<py::ssize_t>(left_phys), static_cast<py::ssize_t>(minmn)};
+            else left.shape = {static_cast<py::ssize_t>(left_phys), static_cast<py::ssize_t>(minmn)};
+            const int right_cols = static_cast<int>(right_phys * right_env);
+            std::vector<std::complex<double>> new_right(static_cast<std::size_t>(minmn) * right_phys * right_env);
+            scipy_cblas_zgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
+                              minmn, right_cols, n, &alpha,
+                              R.data(), n, right.data.data(), right_cols,
+                              &beta_c, new_right.data(), right_cols);
+            right.data = std::move(new_right);
+            if (right_ndim == 3) right.shape = {static_cast<py::ssize_t>(minmn), static_cast<py::ssize_t>(right_phys), static_cast<py::ssize_t>(right_env)};
+            else right.shape = {static_cast<py::ssize_t>(minmn), static_cast<py::ssize_t>(right_phys)};
+        }
+    }
+
+    // --- Gate step ---
+    adjacent_gate_split_core(
+        chain[i], chain[i + 1],
+        gate_data.data(),
+        absorb_gate, cutoff, cutoff_mode, max_bond, renorm,
+        nullptr
+    );
+
+    // --- Backward swap loop: swap from (i+1,i+2) up to (j-1,j) ---
+    for (int pos = i + 1; pos < j; ++pos) {
+        // Canonicalize bond before swap
+        canonize_bond_mps(chain, static_cast<std::size_t>(pos));
+
+        auto& left = chain[pos];
+        auto& right = chain[pos + 1];
+
+        const std::size_t dl = (left.shape.size() == 3) ? left.shape[0] : 1;
+        const std::size_t pl = left.shape[left.shape.size() - 2];
+        const std::size_t bond = left.shape[left.shape.size() - 1];
+        const std::size_t pr = right.shape[1];
+        const std::size_t dr = (right.shape.size() == 3) ? right.shape[2] : 1;
+
+        std::vector<std::complex<double>> temp(dl * pl * pr * dr);
+        scipy_cblas_zgemm(
+            CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
+            static_cast<int>(dl * pl), static_cast<int>(pr * dr),
+            static_cast<int>(bond),
+            &alpha, left.data.data(), static_cast<int>(bond),
+            right.data.data(), static_cast<int>(pr * dr),
+            &beta_c, temp.data(), static_cast<int>(pr * dr)
+        );
+
+        const std::size_t rows = dl * pr;
+        const std::size_t cols = pl * dr;
+        std::vector<std::complex<double>> mat(rows * cols);
+        for (std::size_t l = 0; l < dl; ++l)
+            for (std::size_t il = 0; il < pl; ++il)
+                for (std::size_t ir = 0; ir < pr; ++ir)
+                    for (std::size_t r = 0; r < dr; ++r)
+                        mat[(l * pr + ir) * cols + il * dr + r] =
+                            temp[(l * pl + il) * (pr * dr) + ir * dr + r];
+
+        auto lr = split_matrix_to_pair_result(
+            mat, static_cast<int>(rows), static_cast<int>(cols),
+            {static_cast<py::ssize_t>(dl), static_cast<py::ssize_t>(pr)},
+            {static_cast<py::ssize_t>(pl), static_cast<py::ssize_t>(dr)},
+            absorb_backward, cutoff, cutoff_mode, max_bond, renorm,
+            nullptr, false, false, false
+        );
+
+        const std::size_t left_ndim = left.shape.size();
+        left.data = std::move(lr.left_data);
+        if (left_ndim == 3) left.shape = lr.left_shape;
+        else left.shape = {lr.left_shape[1], lr.left_shape[2]};
+
+        const std::size_t right_ndim = right.shape.size();
+        right.data = std::move(lr.right_data);
+        if (right_ndim == 3) right.shape = lr.right_shape;
+        else right.shape = {lr.right_shape[0], lr.right_shape[1]};
+    }
+}
+
+// ----------------------------------------------------------------
+// run_single_long_range_gate: process one non-adjacent gate via C++
+// Uses per-swap QR canonicalization (matches Python's approach).
+// ----------------------------------------------------------------
+py::list run_single_long_range_gate(
+    py::list tensor_chain,
+    py::array gate_matrix,
+    int i, int j,
+    int absorb_gate,
+    double cutoff, int cutoff_mode, int max_bond, int renorm
+) {
+    const std::size_t n_sites = py::len(tensor_chain);
+
+    // Extract tensor chain
+    std::vector<MPSTensor> chain(n_sites);
+    for (std::size_t s = 0; s < n_sites; ++s) {
+        auto info = tensor_chain[s].cast<py::array>().request();
+        auto* ptr = static_cast<std::complex<double>*>(info.ptr);
+        chain[s].shape.assign(info.shape.begin(), info.shape.end());
+        std::size_t total = 1;
+        for (auto d : info.shape) total *= d;
+        chain[s].data.assign(ptr, ptr + total);
+    }
+
+    // Extract gate matrix
+    auto g_info = gate_matrix.request();
+    auto* g_ptr = static_cast<std::complex<double>*>(g_info.ptr);
+    std::size_t g_total = 1;
+    for (std::size_t d = 0; d < (std::size_t)g_info.ndim; ++d)
+        g_total *= g_info.shape[d];
+    std::vector<std::complex<double>> gate(g_ptr, g_ptr + g_total);
+
+    {
+        py::gil_scoped_release release;
+        apply_long_range_gate_on_chain(
+            chain, static_cast<int>(n_sites),
+            gate, i, j,
+            absorb_gate,
+            cutoff, cutoff_mode, max_bond, renorm
+        );
+    }
+
+    // Write back
+    py::list result;
+    for (std::size_t s = 0; s < n_sites; ++s) {
+        result.append(py::array_t<std::complex<double>>(
+            chain[s].shape, chain[s].data.data()));
+    }
+    return result;
+}
+
+// ----------------------------------------------------------------
+// run_mps_all_gates: process ALL gates (adjacent + non-adjacent) in C++
+// Single conversion in/out, all computation in C++.
+//
+// Gate types:
+//   type=0 ('single'): gate_matrices[g] is (dp, dp), gate_sites[g] = (site, -1)
+//   type=1 ('adj'):    gate_matrices[g] is (2,2,2,2), gate_sites[g] = (i, i+1)
+//   type=2 ('long_range'): gate_matrices[g] is (2,2,2,2), gate_sites[g] = (i, j) where j > i+1
+// gate_types[g] = type integer
+// ----------------------------------------------------------------
+py::list run_mps_all_gates(
+    py::list tensor_chain,
+    py::list gate_matrices,
+    py::list gate_sites,
+    py::list gate_types,
+    int absorb,
+    double cutoff,
+    int cutoff_mode,
+    int max_bond,
+    int renorm
+) {
+    const std::size_t n_sites = py::len(tensor_chain);
+    const std::size_t n_gates = py::len(gate_matrices);
+
+    // Phase 1: Extract all data
+    std::vector<MPSTensor> chain(n_sites);
+    for (std::size_t s = 0; s < n_sites; ++s) {
+        auto info = tensor_chain[s].cast<py::array>().request();
+        auto* ptr = static_cast<std::complex<double>*>(info.ptr);
+        chain[s].shape.assign(info.shape.begin(), info.shape.end());
+        std::size_t total = 1;
+        for (auto d : info.shape) total *= d;
+        chain[s].data.assign(ptr, ptr + total);
+    }
+
+    std::vector<std::vector<std::complex<double>>> gates(n_gates);
+    for (std::size_t g = 0; g < n_gates; ++g) {
+        auto info = gate_matrices[g].cast<py::array>().request();
+        auto* ptr = static_cast<std::complex<double>*>(info.ptr);
+        std::size_t total = 1;
+        for (std::size_t d = 0; d < (std::size_t)info.ndim; ++d)
+            total *= info.shape[d];
+        gates[g].assign(ptr, ptr + total);
+    }
+
+    struct GateInfo {
+        int i, j;
+        int type;  // 0=single, 1=adj, 2=long_range
+    };
+    std::vector<GateInfo> gate_infos(n_gates);
+    for (std::size_t g = 0; g < n_gates; ++g) {
+        auto t = gate_sites[g].cast<py::tuple>();
+        gate_infos[g].i = py::cast<int>(t[0]);
+        gate_infos[g].j = py::cast<int>(t[1]);
+        gate_infos[g].type = gate_types[g].cast<int>();
+    }
+
+    // Phase 2: Process gates sequentially
+    {
+        py::gil_scoped_release release;
+        for (std::size_t g = 0; g < n_gates; ++g) {
+            const auto& gi = gate_infos[g];
+            if (gi.type == 0) {
+                // Single-qubit gate: contract gate with tensor in-place
+                auto& T = chain[gi.i];
+                const auto& G = gates[g];
+                const std::size_t ndim = T.shape.size();
+                std::size_t left_dim = 1, phys_dim, right_dim = 1;
+                if (ndim == 3) {
+                    left_dim = T.shape[0]; phys_dim = T.shape[1]; right_dim = T.shape[2];
+                } else if (ndim == 2) {
+                    if (gi.i == 0) { phys_dim = T.shape[0]; right_dim = T.shape[1]; }
+                    else { left_dim = T.shape[0]; phys_dim = T.shape[1]; }
+                } else {
+                    phys_dim = T.shape[0];
+                }
+                if (phys_dim == 2 && G.size() == 4) {
+                    std::vector<std::complex<double>> new_data(T.data.size());
+                    for (std::size_t l = 0; l < left_dim; ++l)
+                        for (std::size_t r = 0; r < right_dim; ++r) {
+                            auto t0 = T.data[l * phys_dim * right_dim + 0 * right_dim + r];
+                            auto t1 = T.data[l * phys_dim * right_dim + 1 * right_dim + r];
+                            new_data[l * phys_dim * right_dim + 0 * right_dim + r] =
+                                G[0] * t0 + G[1] * t1;
+                            new_data[l * phys_dim * right_dim + 1 * right_dim + r] =
+                                G[2] * t0 + G[3] * t1;
+                        }
+                    T.data = std::move(new_data);
+                } else {
+                    std::vector<std::complex<double>> new_data(left_dim * phys_dim * right_dim);
+                    const std::complex<double> al = 1.0, be = 0.0;
+                    for (std::size_t l = 0; l < left_dim; ++l) {
+                        scipy_cblas_zgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
+                            static_cast<int>(phys_dim), static_cast<int>(right_dim),
+                            static_cast<int>(phys_dim), &al,
+                            G.data(), static_cast<int>(phys_dim),
+                            T.data.data() + l * phys_dim * right_dim,
+                            static_cast<int>(right_dim),
+                            &be, new_data.data() + l * phys_dim * right_dim,
+                            static_cast<int>(right_dim));
+                    }
+                    T.data = std::move(new_data);
+                }
+            } else if (gi.type == 1) {
+                // Adjacent 2-qubit gate
+                adjacent_gate_split_core(
+                    chain[gi.i], chain[gi.j],
+                    gates[g].data(),
+                    absorb, cutoff, cutoff_mode, max_bond, renorm,
+                    nullptr
+                );
+            } else {
+                // Long-range 2-qubit gate: forward swaps + gate + backward swaps
+                apply_long_range_gate_on_chain(
+                    chain, static_cast<int>(n_sites), gates[g], gi.i, gi.j,
+                    absorb, cutoff, cutoff_mode, max_bond, renorm
+                );
+            }
+        }
+    }
+
+    // Phase 3: Write back
+    py::list result;
+    for (std::size_t s = 0; s < n_sites; ++s) {
+        result.append(py::array_t<std::complex<double>>(
+            chain[s].shape, chain[s].data.data()));
     }
     return result;
 }
@@ -1920,6 +3042,99 @@ py::tuple adjacent_gate_split(
     return py::make_tuple(left_p, right_p);
 }
 
+// ----------------------------------------------------------------
+// canonize_bond_left: QR-decompose left tensor, absorb R into right
+// This is the C++ equivalent of Python's tensor_canonize_bond(T1, T2, absorb="right")
+// Makes left tensor isometric (Q from QR), right absorbs R factor.
+// ----------------------------------------------------------------
+struct Tensor3 {
+    py::ssize_t dl;  // left bond dimension
+    py::ssize_t dp;  // physical dimension
+    py::ssize_t dr;  // right bond dimension
+    std::vector<std::complex<double>> data;
+};
+
+static void canonize_bond_left(Tensor3& left, Tensor3& right) {
+    // left shape: (dl, dp, bond), right shape: (bond, dp2, dr2)
+    // bond = left.dr = right.dl
+    const auto m = static_cast<int>(left.dl) * static_cast<int>(left.dp);
+    const int n = static_cast<int>(left.dr);  // = bond dimension
+    const int minmn = std::min(m, n);
+
+    if (minmn == 0) return;
+
+    // Step 1: QR of left tensor reshaped as (m, n) matrix
+    // left is stored row-major as (dl, dp, dr) → already (dl*dp, dr) in memory
+    std::vector<std::complex<double>> tau(minmn);
+    const int info_qr = scipy_LAPACKE_zgeqrf(
+        LAPACK_ROW_MAJOR, m, n, left.data.data(), n, tau.data()
+    );
+    if (info_qr != 0) {
+        throw std::runtime_error("canonize_bond_left: zgeqrf failed, info=" + std::to_string(info_qr));
+    }
+
+    // Extract R (minmn × n upper triangular) from the QR factorization
+    // R lives in the upper triangle of the factored matrix
+    std::vector<std::complex<double>> R(static_cast<std::size_t>(minmn) * n, 0.0);
+    for (int i = 0; i < minmn; ++i) {
+        for (int j = i; j < n; ++j) {
+            R[static_cast<std::size_t>(i) * n + j] =
+                left.data[static_cast<std::size_t>(i) * n + j];
+        }
+    }
+
+    // Step 2: Form Q in left tensor
+    // Copy the Householder vectors into left, then call zungqr
+    // After zgeqrf, left.data contains the Householder vectors in the lower triangle
+    // and diagonal/upper triangle. For zungqr, we need the first minmn columns.
+    // Actually, zgeqrf stores the result in-place. We need to set up the matrix
+    // for zungqr which expects the full m×n matrix with Householder vectors.
+    // left.data is already in the right format (m rows × n cols).
+    // zungqr will overwrite it with Q (m × minmn).
+    // But zungqr expects lda = minmn for the m×minmn output.
+    // We need to compact the data.
+    std::vector<std::complex<double>> Q_work(static_cast<std::size_t>(m) * minmn);
+    for (int i = 0; i < m; ++i) {
+        for (int j = 0; j < minmn; ++j) {
+            Q_work[static_cast<std::size_t>(i) * minmn + j] =
+                left.data[static_cast<std::size_t>(i) * n + j];
+        }
+    }
+    const int info_q = scipy_LAPACKE_zungqr(
+        LAPACK_ROW_MAJOR, m, minmn, minmn, Q_work.data(), minmn, tau.data()
+    );
+    if (info_q != 0) {
+        throw std::runtime_error("canonize_bond_left: zungqr failed, info=" + std::to_string(info_q));
+    }
+
+    left.data = std::move(Q_work);
+    left.dr = minmn;
+
+    // Step 3: Multiply R × right → new_right
+    // R: (minmn, n), right: (n, dp2*dr2) → (minmn, dp2*dr2)
+    const int dp2 = static_cast<int>(right.dp);
+    const int dr2 = static_cast<int>(right.dr);
+    const int right_cols = dp2 * dr2;
+    std::vector<std::complex<double>> new_right(static_cast<std::size_t>(minmn) * right_cols);
+    {
+        const std::complex<double> alpha = 1.0, beta = 0.0;
+        scipy_cblas_zgemm(
+            CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
+            minmn, right_cols, n,
+            &alpha,
+            R.data(), n,
+            right.data.data(), right_cols,
+            &beta,
+            new_right.data(), right_cols
+        );
+    }
+
+    right.data = std::move(new_right);
+    right.dl = minmn;
+
+    // left shape: (dl, dp, minmn), right shape: (minmn, dp2, dr2)
+}
+
 py::list long_range_gate_split(
     py::list tensors_obj,
     py::array gate_obj,
@@ -1961,12 +3176,6 @@ py::list long_range_gate_split(
         );
     }
 
-    struct Tensor3 {
-        py::ssize_t dl;
-        py::ssize_t dp;
-        py::ssize_t dr;
-        std::vector<std::complex<double>> data;
-    };
     std::vector<Tensor3> ts;
     ts.reserve(static_cast<std::size_t>(nsites));
     for (auto item : tensors_obj) {
@@ -1999,9 +3208,11 @@ py::list long_range_gate_split(
     std::vector<std::complex<double>> gate_out_work;
     LongRangeProfile profile;
     profile.enabled = profile_long_range_forward_enabled();
+    SplitWorkspace ws;
     const std::complex<double> alpha = 1.0;
     const std::complex<double> beta = 0.0;
 
+    // --- Forward swap loop ---
     for (std::ptrdiff_t pos = static_cast<std::ptrdiff_t>(nsites) - 2; pos >= 1; --pos) {
         auto& tl = ts[static_cast<std::size_t>(pos)];
         auto& tr = ts[static_cast<std::size_t>(pos + 1)];
@@ -2064,7 +3275,10 @@ py::list long_range_gate_split(
             max_bond,
             renorm,
             &profile,
-            false
+            false,
+            false,
+            false,  // gate_stage=false for forward swap
+            &ws     // reuse pre-allocated SVD buffers
         );
         if (profile.enabled) {
             profile.forward_svd_s += std::chrono::duration<double>(
@@ -2081,6 +3295,10 @@ py::list long_range_gate_split(
         tr.data = std::move(lr.right_data);
     }
 
+    // --- Canonicalize gate pair before gate step ---
+    canonize_bond_left(ts[0], ts[1]);
+
+    // --- Gate step ---
     {
         auto& tl = ts[0];
         auto& tr = ts[1];
@@ -2142,7 +3360,10 @@ py::list long_range_gate_split(
             max_bond,
             renorm,
             &profile,
-            true
+            true,
+            false,
+            false,
+            &ws     // reuse pre-allocated SVD buffers
         );
         if (profile.enabled) {
             profile.gate_svd_s += std::chrono::duration<double>(
@@ -2159,6 +3380,7 @@ py::list long_range_gate_split(
         tr.data = std::move(lr.right_data);
     }
 
+    // --- Backward swap loop ---
     for (py::ssize_t pos = 1; pos < nsites - 1; ++pos) {
         auto& tl = ts[static_cast<std::size_t>(pos)];
         auto& tr = ts[static_cast<std::size_t>(pos + 1)];
@@ -2208,7 +3430,7 @@ py::list long_range_gate_split(
             max_bond,
             renorm,
             &profile,
-            true
+            true  // gate_stage=true for backward swap
         );
         tl.dl = lr.left_shape[0];
         tl.dp = lr.left_shape[1];
@@ -2288,12 +3510,6 @@ py::list long_range_gate_split_forward(
         );
     }
 
-    struct Tensor3 {
-        py::ssize_t dl;
-        py::ssize_t dp;
-        py::ssize_t dr;
-        std::vector<std::complex<double>> data;
-    };
     std::vector<Tensor3> ts;
     ts.reserve(static_cast<std::size_t>(nsites));
     for (auto item : tensors_obj) {
@@ -2324,12 +3540,24 @@ py::list long_range_gate_split_forward(
     std::vector<std::complex<double>> matrix_work;
     std::vector<std::complex<double>> gate_pair_work;
     std::vector<std::complex<double>> gate_out_work;
+    // Pre-allocated SVD workspace (reused across all swap+gate steps)
+    SplitWorkspace ws;
     LongRangeProfile profile;
     profile.enabled = true;
     const std::complex<double> alpha = 1.0;
     const std::complex<double> beta = 0.0;
 
+    // --- Forward swap loop ---
+    // Matches Python's _swap_chain_with_compress_impl: canonicalize bond
+    // before each swap step (QR), then contract + swap + split (SVD).
     for (std::ptrdiff_t pos = static_cast<std::ptrdiff_t>(nsites) - 2; pos >= 1; --pos) {
+        // Canonicalize bond (pos, pos+1) — equivalent to Python's
+        // canonicalize_((pos, pos+1)) which sweeps orth center to this bond.
+        canonize_bond_left(
+            ts[static_cast<std::size_t>(pos)],
+            ts[static_cast<std::size_t>(pos + 1)]
+        );
+
         auto& tl = ts[static_cast<std::size_t>(pos)];
         auto& tr = ts[static_cast<std::size_t>(pos + 1)];
         if (tl.dr != tr.dl) {
@@ -2391,7 +3619,10 @@ py::list long_range_gate_split_forward(
             max_bond,
             renorm,
             &profile,
-            false
+            false,
+            false,
+            false,  // gate_stage=false for forward swap
+            &ws     // reuse pre-allocated SVD buffers
         );
         if (profile.enabled) {
             profile.forward_svd_s += std::chrono::duration<double>(
@@ -2408,6 +3639,10 @@ py::list long_range_gate_split_forward(
         tr.data = std::move(lr.right_data);
     }
 
+    // --- Canonicalize gate pair before gate step ---
+    canonize_bond_left(ts[0], ts[1]);
+
+    // --- Gate step ---
     {
         auto& tl = ts[0];
         auto& tr = ts[1];
@@ -2469,7 +3704,10 @@ py::list long_range_gate_split_forward(
             max_bond,
             renorm,
             &profile,
-            true
+            true,
+            false,
+            false,
+            &ws     // reuse pre-allocated SVD buffers
         );
         if (profile.enabled) {
             profile.gate_svd_s += std::chrono::duration<double>(
@@ -2517,11 +3755,6 @@ py::list long_range_gate_split_forward(
 // ---------------------------------------------------------------------------
 // Batch adjacent gate split with OpenMP parallelism
 // ---------------------------------------------------------------------------
-
-#if USE_MKL_THREADS
-extern "C" int MKL_Get_Max_Threads();
-extern "C" void MKL_Set_Num_Threads(int);
-#endif
 
 struct BatchGateWorkItem {
     // Input data (contiguous, row-major)
@@ -2835,6 +4068,16 @@ PYBIND11_MODULE(_tensor_cxx, m) {
         "Process all adjacent MPS gates in C++, eliminating Python overhead"
     );
     m.def(
+        "run_mps_all_gates",
+        &run_mps_all_gates,
+        "Process all MPS gates (adjacent + non-adjacent) in C++, single conversion"
+    );
+    m.def(
+        "run_single_long_range_gate",
+        &run_single_long_range_gate,
+        "Process one non-adjacent gate via C++ with orthogonality center tracking"
+    );
+    m.def(
         "long_range_gate_split",
         &long_range_gate_split,
         "Long-range gate with forward swaps, gate split, and backward swaps"
@@ -2865,6 +4108,21 @@ PYBIND11_MODULE(_tensor_cxx, m) {
         d["svd_mn_max"] = g_adj_timing.svd_mn_max;
         return d;
     }, "Get timing breakdown for adjacent_gate_split");
+
+    m.def("get_run_mps_timing", []() -> py::dict {
+        py::dict d;
+        d["call_count"] = g_run_mps_timing.call_count;
+        d["gate_count"] = g_run_mps_timing.gate_count;
+        d["t_gemm1"] = g_run_mps_timing.t_gemm1;
+        d["t_gemm2"] = g_run_mps_timing.t_gemm2;
+        d["t_transpose"] = g_run_mps_timing.t_transpose;
+        d["t_svd"] = g_run_mps_timing.t_svd;
+        d["t_phase3_copy"] = g_run_mps_timing.t_phase3_copy;
+        d["max_m"] = g_run_mps_timing.max_m;
+        d["max_n"] = g_run_mps_timing.max_n;
+        d["max_minmn"] = g_run_mps_timing.max_minmn;
+        return d;
+    }, "Get timing breakdown for run_mps_gates");
 
     m.def("get_svd_profile_stats", []() -> py::dict {
         SVDProfile& prof = get_svd_profile();
