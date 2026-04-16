@@ -69,6 +69,7 @@ using SteadyClock = std::chrono::steady_clock;
   #define scipy_LAPACKE_zgelqf  LAPACKE_zgelqf
   #define scipy_LAPACKE_zunglq  LAPACKE_zunglq
   #define USE_MKL_THREADS 0
+  #define USE_BLIS_MT 1
 
   // Fortran LAPACK interface (column-major native).
   // Used by the column-major path to bypass LAPACKE's ROW_MAJOR overhead.
@@ -314,6 +315,12 @@ static void transpose_cm_to_rm(
 #if USE_MKL_THREADS
 extern "C" int MKL_Get_Max_Threads();
 extern "C" void MKL_Set_Num_Threads(int);
+#endif
+
+// BLIS thread control (forward declarations for USE_BLIS_MT path)
+#if USE_BLIS_MT
+extern "C" int bli_thread_get_num_threads(void);
+extern "C" void bli_thread_set_num_threads(int value);
 #endif
 
 py::tuple axis_map(const py::tuple& source, const py::tuple& target) {
@@ -1934,14 +1941,30 @@ py::list run_mps_gates(
         saved_blas_threads = MKL_Get_Max_Threads();
         MKL_Set_Num_Threads(1);
         #endif
+        #if USE_BLIS_MT
+        saved_blas_threads = bli_thread_get_num_threads();
+        bli_thread_set_num_threads(1);
+        #endif
+        // LPT scheduling: sort gates by descending estimated cost so dynamic
+        // scheduler assigns the largest tasks first, improving load balance.
+        std::vector<std::size_t> order(n_gates);
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            auto [ai, aj] = sites[a];
+            auto [bi, bj] = sites[b];
+            std::size_t cost_a = chain[ai].data.size() * chain[aj].data.size();
+            std::size_t cost_b = chain[bi].data.size() * chain[bj].data.size();
+            return cost_a > cost_b;
+        });
         {
             py::gil_scoped_release release;
             #pragma omp parallel for schedule(dynamic, 1)
             for (std::size_t g = 0; g < n_gates; ++g) {
-                auto [si, sj] = sites[g];
+                std::size_t idx = order[g];
+                auto [si, sj] = sites[idx];
                 adjacent_gate_split_core(
                     chain[si], chain[sj],
-                    gates[g].data(),
+                    gates[idx].data(),
                     absorb, cutoff, cutoff_mode, max_bond, renorm,
                     &g_run_mps_timing
                 );
@@ -1949,6 +1972,9 @@ py::list run_mps_gates(
         }
         #if USE_MKL_THREADS
         MKL_Set_Num_Threads(saved_blas_threads);
+        #endif
+        #if USE_BLIS_MT
+        bli_thread_set_num_threads(saved_blas_threads);
         #endif
     } else {
         // Sequential: gates have overlapping sites, must process in order
@@ -4142,13 +4168,28 @@ py::list batch_adjacent_gate_split(
     saved_blas_threads = MKL_Get_Max_Threads();
     MKL_Set_Num_Threads(1);
     #endif
+    #if USE_BLIS_MT
+    saved_blas_threads = bli_thread_get_num_threads();
+    bli_thread_set_num_threads(1);
+    #endif
 
     std::vector<BatchGateResult> results(N);
+
+    // LPT scheduling: sort by descending estimated cost so dynamic
+    // scheduler assigns the largest tasks first, improving load balance.
+    std::vector<std::size_t> order(N);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        std::size_t cost_a = work_items[a].ti_data.size() * work_items[a].tj_data.size();
+        std::size_t cost_b = work_items[b].ti_data.size() * work_items[b].tj_data.size();
+        return cost_a > cost_b;
+    });
 
     {
         py::gil_scoped_release release;
         #pragma omp parallel for schedule(dynamic, 1) if(num_threads > 1) num_threads(num_threads)
-        for (std::size_t i = 0; i < N; ++i) {
+        for (std::size_t idx = 0; idx < N; ++idx) {
+            std::size_t i = order[idx];
             results[i] = process_batch_gate_item(
                 work_items[i], cutoff, cutoff_mode, max_bond, renorm
             );
@@ -4158,6 +4199,9 @@ py::list batch_adjacent_gate_split(
     // Restore BLAS threads
     #if USE_MKL_THREADS
     MKL_Set_Num_Threads(saved_blas_threads);
+    #endif
+    #if USE_BLIS_MT
+    bli_thread_set_num_threads(saved_blas_threads);
     #endif
 
     // ---- Phase 3: Convert results back to numpy (GIL held) ----
