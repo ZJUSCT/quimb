@@ -12,6 +12,16 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "quimb/tensor/_ext/tensor_cxx.cpp"
 SITE_PACKAGES = Path(sysconfig.get_paths()["purelib"])
 
+# _tensor_cxx also owns the MPIMPS MPI helper API.  Build with the MPI C++
+# wrapper so mpi.h and libmpi are resolved consistently with mpirun.
+if os.environ.get("QUIMB_TENSOR_CXX_WITH_MPI", "1") != "0":
+    mpicxx = os.environ.get("MPICXX", "/usr/mpi/gcc/openmpi-4.1.9a1/bin/mpicxx")
+    if Path(mpicxx).exists():
+        os.environ.setdefault("CXX", mpicxx)
+        os.environ.setdefault("CC", mpicxx)
+    else:
+        print(f"WARNING: MPICXX not found at {mpicxx}; falling back to default compiler")
+
 
 def _find_openblas():
     patterns = (

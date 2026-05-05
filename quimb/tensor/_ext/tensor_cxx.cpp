@@ -1,20 +1,68 @@
 #include <chrono>
+#include <mpi.h>
 #include <algorithm>
 #include <complex>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
+#include <atomic>
+#include <dlfcn.h>
+#include <mutex>
+#include <omp.h>
 
+#include <unordered_map>
+#define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
+#define PY_ARRAY_UNIQUE_SYMBOL _tensor_cxx_ARRAY_API
+#include <numpy/arrayobject.h>
+#include <numpy/ndarraytypes.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
+
+// numpy 2.x exposes PyArray_Dims in ndarraytypes.h (included via arrayobject.h)
+// Layout: {npy_intp* ptr, int len}
 #include <pybind11/stl.h>
+#include <unordered_map>
+
 
 namespace py = pybind11;
 using SteadyClock = std::chrono::steady_clock;
+using cdouble = std::complex<double>;
+
+// ---- LAPACK workspace cache structs ----
+// Defined here (before BLAS ifdef) so both the static fortran_z* wrappers
+// (inside USE_BLAS_ONLY) and the runtime mkl_fortran_z* wrappers can reuse them.
+struct ZgesddWS {
+    std::vector<std::complex<double>> work{1};
+    std::vector<double> rwork{1};
+    std::vector<int> iwork{1};
+    int cached_m = -1, cached_n = -1, cached_lwork = 0;
+};
+struct ZgeqrfWS {
+    std::vector<std::complex<double>> work{1};
+    int cached_m = -1, cached_n = -1, cached_lwork = 0;
+};
+struct ZungqrWS {
+    std::vector<std::complex<double>> work{1};
+    int cached_m = -1, cached_n = -1, cached_k = -1, cached_lwork = 0;
+};
+struct ZgelqfWS {
+    std::vector<std::complex<double>> work{1};
+    int cached_m = -1, cached_n = -1, cached_lwork = 0;
+};
+struct ZunglqWS {
+    std::vector<std::complex<double>> work{1};
+    int cached_m = -1, cached_n = -1, cached_k = -1, cached_lwork = 0;
+};
 
 // ---- BLAS/LAPACK backend selection ----
 // Strategy: use AOCL-BLIS for BLAS (fast zgemm on Zen4) and OpenBLAS for
@@ -103,83 +151,101 @@ using SteadyClock = std::chrono::steady_clock;
       const std::complex<double>* tau,
       std::complex<double>* work, int* lwork, int* info);
 
-  // Wrappers that handle workspace query/allocation for Fortran LAPACK
   static int fortran_zgesdd(char jobz, int m, int n,
       std::complex<double>* a, int lda,
       double* s,
       std::complex<double>* u, int ldu,
       std::complex<double>* vt, int ldvt) {
+      static thread_local ZgesddWS ws;
       int minmn = std::min(m, n);
-      std::vector<std::complex<double>> work(1);
-      std::vector<double> rwork;
-      std::vector<int> iwork;
+      if (m != ws.cached_m || n != ws.cached_n) {
+          int info = 0, lwork = -1;
+          ws.work.resize(1);
+          zgesdd_(&jobz, &m, &n, a, &lda, s, u, &ldu, vt, &ldvt,
+                  ws.work.data(), &lwork, ws.rwork.data(), ws.iwork.data(), &info);
+          if (info != 0) return info;
+          ws.cached_lwork = static_cast<int>(std::real(ws.work[0]));
+          ws.work.resize(static_cast<std::size_t>(ws.cached_lwork));
+          int lrwork = (jobz == 'N') ? 7 : 5 * minmn * minmn + 5 * minmn;
+          ws.rwork.resize(static_cast<std::size_t>(lrwork));
+          ws.iwork.resize(static_cast<std::size_t>(8 * minmn));
+          ws.cached_m = m; ws.cached_n = n;
+      }
       int info = 0;
-      int lwork = -1;
-      // Workspace query
-      zgesdd_(&jobz, &m, &n, a, &lda, s, u, &ldu, vt, &ldvt, work.data(), &lwork, rwork.data(), iwork.data(), &info);
-      if (info != 0) return info;
-      lwork = static_cast<int>(std::real(work[0]));
-      work.resize(static_cast<std::size_t>(lwork));
-      int lrwork = (jobz == 'N') ? 7 : 5 * minmn * minmn + 5 * minmn;
-      rwork.resize(static_cast<std::size_t>(lrwork));
-      iwork.resize(static_cast<std::size_t>(8 * minmn));
-      zgesdd_(&jobz, &m, &n, a, &lda, s, u, &ldu, vt, &ldvt, work.data(), &lwork, rwork.data(), iwork.data(), &info);
+      zgesdd_(&jobz, &m, &n, a, &lda, s, u, &ldu, vt, &ldvt,
+              ws.work.data(), &ws.cached_lwork, ws.rwork.data(), ws.iwork.data(), &info);
       return info;
   }
 
   static int fortran_zgeqrf(int m, int n,
       std::complex<double>* a, int lda,
       std::complex<double>* tau) {
-      std::vector<std::complex<double>> work(1);
+      static thread_local ZgeqrfWS ws;
+      if (m != ws.cached_m || n != ws.cached_n) {
+          int info = 0, lwork = -1;
+          ws.work.resize(1);
+          zgeqrf_(&m, &n, a, &lda, tau, ws.work.data(), &lwork, &info);
+          if (info != 0) return info;
+          ws.cached_lwork = static_cast<int>(std::real(ws.work[0]));
+          ws.work.resize(static_cast<std::size_t>(ws.cached_lwork));
+          ws.cached_m = m; ws.cached_n = n;
+      }
       int info = 0;
-      int lwork = -1;
-      zgeqrf_(&m, &n, a, &lda, tau, work.data(), &lwork, &info);
-      if (info != 0) return info;
-      lwork = static_cast<int>(std::real(work[0]));
-      work.resize(static_cast<std::size_t>(lwork));
-      zgeqrf_(&m, &n, a, &lda, tau, work.data(), &lwork, &info);
+      zgeqrf_(&m, &n, a, &lda, tau, ws.work.data(), &ws.cached_lwork, &info);
       return info;
   }
 
   static int fortran_zungqr(int m, int n, int k,
       std::complex<double>* a, int lda,
       const std::complex<double>* tau) {
-      std::vector<std::complex<double>> work(1);
+      static thread_local ZungqrWS ws;
+      if (m != ws.cached_m || n != ws.cached_n || k != ws.cached_k) {
+          int info = 0, lwork = -1;
+          ws.work.resize(1);
+          zungqr_(&m, &n, &k, a, &lda, tau, ws.work.data(), &lwork, &info);
+          if (info != 0) return info;
+          ws.cached_lwork = static_cast<int>(std::real(ws.work[0]));
+          ws.work.resize(static_cast<std::size_t>(ws.cached_lwork));
+          ws.cached_m = m; ws.cached_n = n; ws.cached_k = k;
+      }
       int info = 0;
-      int lwork = -1;
-      zungqr_(&m, &n, &k, a, &lda, tau, work.data(), &lwork, &info);
-      if (info != 0) return info;
-      lwork = static_cast<int>(std::real(work[0]));
-      work.resize(static_cast<std::size_t>(lwork));
-      zungqr_(&m, &n, &k, a, &lda, tau, work.data(), &lwork, &info);
+      zungqr_(&m, &n, &k, a, &lda, tau, ws.work.data(), &ws.cached_lwork, &info);
       return info;
   }
 
   static int fortran_zgelqf(int m, int n,
       std::complex<double>* a, int lda,
       std::complex<double>* tau) {
-      std::vector<std::complex<double>> work(1);
+      static thread_local ZgelqfWS ws;
+      if (m != ws.cached_m || n != ws.cached_n) {
+          int info = 0, lwork = -1;
+          ws.work.resize(1);
+          zgelqf_(&m, &n, a, &lda, tau, ws.work.data(), &lwork, &info);
+          if (info != 0) return info;
+          ws.cached_lwork = static_cast<int>(std::real(ws.work[0]));
+          ws.work.resize(static_cast<std::size_t>(ws.cached_lwork));
+          ws.cached_m = m; ws.cached_n = n;
+      }
       int info = 0;
-      int lwork = -1;
-      zgelqf_(&m, &n, a, &lda, tau, work.data(), &lwork, &info);
-      if (info != 0) return info;
-      lwork = static_cast<int>(std::real(work[0]));
-      work.resize(static_cast<std::size_t>(lwork));
-      zgelqf_(&m, &n, a, &lda, tau, work.data(), &lwork, &info);
+      zgelqf_(&m, &n, a, &lda, tau, ws.work.data(), &ws.cached_lwork, &info);
       return info;
   }
 
   static int fortran_zunglq(int m, int n, int k,
       std::complex<double>* a, int lda,
       const std::complex<double>* tau) {
-      std::vector<std::complex<double>> work(1);
+      static thread_local ZunglqWS ws;
+      if (m != ws.cached_m || n != ws.cached_n || k != ws.cached_k) {
+          int info = 0, lwork = -1;
+          ws.work.resize(1);
+          zunglq_(&m, &n, &k, a, &lda, tau, ws.work.data(), &lwork, &info);
+          if (info != 0) return info;
+          ws.cached_lwork = static_cast<int>(std::real(ws.work[0]));
+          ws.work.resize(static_cast<std::size_t>(ws.cached_lwork));
+          ws.cached_m = m; ws.cached_n = n; ws.cached_k = k;
+      }
       int info = 0;
-      int lwork = -1;
-      zunglq_(&m, &n, &k, a, &lda, tau, work.data(), &lwork, &info);
-      if (info != 0) return info;
-      lwork = static_cast<int>(std::real(work[0]));
-      work.resize(static_cast<std::size_t>(lwork));
-      zunglq_(&m, &n, &k, a, &lda, tau, work.data(), &lwork, &info);
+      zunglq_(&m, &n, &k, a, &lda, tau, ws.work.data(), &ws.cached_lwork, &info);
       return info;
   }
 
@@ -287,14 +353,29 @@ constexpr int CBLAS_TRANS = 112;
 // Eliminates LAPACKE_ROW_MAJOR internal transpose overhead by working
 // in column-major natively with LAPACKE_COL_MAJOR.
 
+// Tiled transpose for cache-friendly row-major ↔ col-major conversion.
+// Block size chosen so src_block × dst_block fits in L1 (~32KB).
+// Each complex<double> is 16 bytes, so 32×32 = 1024 elements = 16KB.
 static void transpose_rm_to_cm(
     const std::complex<double>* src, int m, int n,
     std::complex<double>* dst) {
     // src: m×n row-major, src[i*n + j]
     // dst: m×n col-major, dst[j*m + i]
-    for (int i = 0; i < m; ++i) {
-        for (int j = 0; j < n; ++j) {
-            dst[j * m + i] = src[i * n + j];
+    constexpr int BLK = 32;
+    if (m <= BLK && n <= BLK) {
+        // Small matrix: direct loop
+        for (int i = 0; i < m; ++i)
+            for (int j = 0; j < n; ++j)
+                dst[j * m + i] = src[i * n + j];
+        return;
+    }
+    for (int i0 = 0; i0 < m; i0 += BLK) {
+        int imax = std::min(i0 + BLK, m);
+        for (int j0 = 0; j0 < n; j0 += BLK) {
+            int jmax = std::min(j0 + BLK, n);
+            for (int i = i0; i < imax; ++i)
+                for (int j = j0; j < jmax; ++j)
+                    dst[j * m + i] = src[i * n + j];
         }
     }
 }
@@ -304,9 +385,20 @@ static void transpose_cm_to_rm(
     std::complex<double>* dst) {
     // src: m×n col-major, src[j*m + i]
     // dst: m×n row-major, dst[i*n + j]
-    for (int j = 0; j < n; ++j) {
-        for (int i = 0; i < m; ++i) {
-            dst[i * n + j] = src[j * m + i];
+    constexpr int BLK = 32;
+    if (m <= BLK && n <= BLK) {
+        for (int j = 0; j < n; ++j)
+            for (int i = 0; i < m; ++i)
+                dst[i * n + j] = src[j * m + i];
+        return;
+    }
+    for (int i0 = 0; i0 < m; i0 += BLK) {
+        int imax = std::min(i0 + BLK, m);
+        for (int j0 = 0; j0 < n; j0 += BLK) {
+            int jmax = std::min(j0 + BLK, n);
+            for (int i = i0; i < imax; ++i)
+                for (int j = j0; j < jmax; ++j)
+                    dst[i * n + j] = src[j * m + i];
         }
     }
 }
@@ -322,6 +414,226 @@ extern "C" void MKL_Set_Num_Threads(int);
 extern "C" int bli_thread_get_num_threads(void);
 extern "C" void bli_thread_set_num_threads(int value);
 #endif
+
+// ---- MKL runtime loader (dlopen) ----
+// Loads MKL at runtime for use in OMP parallel regions.
+// MKL with Intel threading (libiomp5) is independent from GNU OpenMP (libgomp),
+// so it can run multi-threaded inside our OMP parallel regions without oversubscription.
+
+#include <dlfcn.h>
+#include <mutex>
+
+struct MKLRuntime {
+    // Fortran LAPACK function pointers (resolved from libmkl_rt.so)
+    int (*zgesdd)(char*, int*, int*, std::complex<double>*, int*, double*,
+                  std::complex<double>*, int*, std::complex<double>*, int*,
+                  std::complex<double>*, int*, double*, int*, int*);
+    int (*zgeqrf)(int*, int*, std::complex<double>*, int*,
+                  std::complex<double>*, std::complex<double>*, int*, int*);
+    int (*zungqr)(int*, int*, int*, std::complex<double>*, int*,
+                  const std::complex<double>*, std::complex<double>*, int*, int*);
+    int (*zgelqf)(int*, int*, std::complex<double>*, int*,
+                  std::complex<double>*, std::complex<double>*, int*, int*);
+    int (*zunglq)(int*, int*, int*, std::complex<double>*, int*,
+                  const std::complex<double>*, std::complex<double>*, int*, int*);
+    void (*set_num_threads)(int);
+    int  (*get_max_threads)();
+    void* handle;
+    bool loaded;
+    bool enabled;  // controlled by QUIMB_USE_MKL_BLAS env var
+    int  num_threads;  // MKL threads to use inside parallel regions
+
+    MKLRuntime() : zgesdd(nullptr), zgeqrf(nullptr), zungqr(nullptr),
+                   zgelqf(nullptr), zunglq(nullptr),
+                   set_num_threads(nullptr), get_max_threads(nullptr),
+                   handle(nullptr), loaded(false), enabled(false), num_threads(4) {}
+};
+
+static MKLRuntime g_mkl;
+static std::once_flag g_mkl_once;
+
+static void init_mkl() {
+    const char* env = std::getenv("QUIMB_USE_MKL_BLAS");
+    if (!env || env[0] != '1') return;
+    g_mkl.enabled = true;
+
+    // Optional thread count override
+    const char* nt_env = std::getenv("QUIMB_MKL_BLAS_THREADS");
+    if (nt_env) g_mkl.num_threads = std::atoi(nt_env);
+
+    // Set MKL threading layer to Intel (uses libiomp5, not libgomp)
+    // and enable AMD CPU optimization before loading
+    setenv("MKL_THREADING_LAYER", "INTEL", 0);
+    setenv("MKL_DEBUG_CPU_TYPE", "5", 0);
+
+    // Preload libiomp5 so MKL's INTEL threading layer can find it
+    const char* iomp5_paths[] = {
+        "/home/ckyasb/spack/opt/spack/linux-zen4/intel-oneapi-mkl-2025.3.1-kq7kp32hdgtetvb25n7zqe3byfi5hszb/compiler/2025.3/lib/libiomp5.so",
+        "libiomp5.so",
+        nullptr
+    };
+    for (int i = 0; iomp5_paths[i]; ++i) {
+        void* h = dlopen(iomp5_paths[i], RTLD_LAZY | RTLD_GLOBAL);
+        if (h) break;
+    }
+
+    // Try known MKL paths
+    const char* paths[] = {
+        "/home/ckyasb/spack/opt/spack/linux-zen4/intel-oneapi-mkl-2025.3.1-kq7kp32hdgtetvb25n7zqe3byfi5hszb/mkl/2025.3/lib/libmkl_rt.so.2",
+        "libmkl_rt.so.2",
+        "libmkl_rt.so",
+        nullptr
+    };
+
+    for (int i = 0; paths[i]; ++i) {
+        g_mkl.handle = dlopen(paths[i], RTLD_LAZY | RTLD_GLOBAL);
+        if (g_mkl.handle) break;
+    }
+    if (!g_mkl.handle) {
+        std::fprintf(stderr, "[tensor_cxx] MKL dlopen failed: %s\n", dlerror());
+        return;
+    }
+
+    // Resolve symbols
+    g_mkl.zgesdd = (int(*)(char*,int*,int*,std::complex<double>*,int*,double*,
+        std::complex<double>*,int*,std::complex<double>*,int*,
+        std::complex<double>*,int*,double*,int*,int*))
+        dlsym(g_mkl.handle, "zgesdd_");
+    g_mkl.zgeqrf = (int(*)(int*,int*,std::complex<double>*,int*,
+        std::complex<double>*,std::complex<double>*,int*,int*))
+        dlsym(g_mkl.handle, "zgeqrf_");
+    g_mkl.zungqr = (int(*)(int*,int*,int*,std::complex<double>*,int*,
+        const std::complex<double>*,std::complex<double>*,int*,int*))
+        dlsym(g_mkl.handle, "zungqr_");
+    g_mkl.zgelqf = (int(*)(int*,int*,std::complex<double>*,int*,
+        std::complex<double>*,std::complex<double>*,int*,int*))
+        dlsym(g_mkl.handle, "zgelqf_");
+    g_mkl.zunglq = (int(*)(int*,int*,int*,std::complex<double>*,int*,
+        const std::complex<double>*,std::complex<double>*,int*,int*))
+        dlsym(g_mkl.handle, "zunglq_");
+    g_mkl.set_num_threads = (void(*)(int)) dlsym(g_mkl.handle, "MKL_Set_Num_Threads");
+    g_mkl.get_max_threads = (int(*)()) dlsym(g_mkl.handle, "MKL_Get_Max_Threads");
+
+    if (!g_mkl.zgesdd || !g_mkl.zgeqrf || !g_mkl.zungqr ||
+        !g_mkl.set_num_threads || !g_mkl.get_max_threads) {
+        std::fprintf(stderr, "[tensor_cxx] MKL symbol resolution failed\n");
+        dlclose(g_mkl.handle);
+        g_mkl.handle = nullptr;
+        return;
+    }
+
+    g_mkl.loaded = true;
+    std::fprintf(stderr, "[tensor_cxx] MKL loaded (libiomp5 threading), threads=%d\n",
+                 g_mkl.num_threads);
+}
+
+static void ensure_mkl_loaded() {
+    std::call_once(g_mkl_once, init_mkl);
+}
+
+// MKL Fortran LAPACK wrappers (workspace query + execution)
+static int mkl_fortran_zgesdd(char jobz, int m, int n,
+    std::complex<double>* a, int lda,
+    double* s,
+    std::complex<double>* u, int ldu,
+    std::complex<double>* vt, int ldvt) {
+    if (!g_mkl.zgesdd) return -1;
+    int minmn = std::min(m, n);
+    static thread_local ZgesddWS ws;
+    if (m != ws.cached_m || n != ws.cached_n) {
+        int info = 0, lwork = -1;
+        ws.work.resize(1);
+        g_mkl.zgesdd(&jobz, &m, &n, a, &lda, s, u, &ldu, vt, &ldvt,
+                     ws.work.data(), &lwork, ws.rwork.data(), ws.iwork.data(), &info);
+        if (info != 0) return info;
+        ws.cached_lwork = static_cast<int>(std::real(ws.work[0]));
+        ws.work.resize(static_cast<std::size_t>(ws.cached_lwork));
+        int lrwork = (jobz == 'N') ? 7 : 5 * minmn * minmn + 5 * minmn;
+        ws.rwork.resize(static_cast<std::size_t>(lrwork));
+        ws.iwork.resize(static_cast<std::size_t>(8 * minmn));
+        ws.cached_m = m; ws.cached_n = n;
+    }
+    int info = 0;
+    g_mkl.zgesdd(&jobz, &m, &n, a, &lda, s, u, &ldu, vt, &ldvt,
+                 ws.work.data(), &ws.cached_lwork, ws.rwork.data(), ws.iwork.data(), &info);
+    return info;
+}
+
+static int mkl_fortran_zgeqrf(int m, int n,
+    std::complex<double>* a, int lda,
+    std::complex<double>* tau) {
+    if (!g_mkl.zgeqrf) return -1;
+    static thread_local ZgeqrfWS ws;
+    if (m != ws.cached_m || n != ws.cached_n) {
+        int info = 0, lwork = -1;
+        ws.work.resize(1);
+        g_mkl.zgeqrf(&m, &n, a, &lda, tau, ws.work.data(), &lwork, &info);
+        if (info != 0) return info;
+        ws.cached_lwork = static_cast<int>(std::real(ws.work[0]));
+        ws.work.resize(static_cast<std::size_t>(ws.cached_lwork));
+        ws.cached_m = m; ws.cached_n = n;
+    }
+    int info = 0;
+    g_mkl.zgeqrf(&m, &n, a, &lda, tau, ws.work.data(), &ws.cached_lwork, &info);
+    return info;
+}
+
+static int mkl_fortran_zungqr(int m, int n, int k,
+    std::complex<double>* a, int lda,
+    const std::complex<double>* tau) {
+    if (!g_mkl.zungqr) return -1;
+    static thread_local ZungqrWS ws;
+    if (m != ws.cached_m || n != ws.cached_n || k != ws.cached_k) {
+        int info = 0, lwork = -1;
+        ws.work.resize(1);
+        g_mkl.zungqr(&m, &n, &k, a, &lda, tau, ws.work.data(), &lwork, &info);
+        if (info != 0) return info;
+        ws.cached_lwork = static_cast<int>(std::real(ws.work[0]));
+        ws.work.resize(static_cast<std::size_t>(ws.cached_lwork));
+        ws.cached_m = m; ws.cached_n = n; ws.cached_k = k;
+    }
+    int info = 0;
+    g_mkl.zungqr(&m, &n, &k, a, &lda, tau, ws.work.data(), &ws.cached_lwork, &info);
+    return info;
+}
+
+static int mkl_fortran_zgelqf(int m, int n,
+    std::complex<double>* a, int lda,
+    std::complex<double>* tau) {
+    if (!g_mkl.zgelqf) return -1;
+    static thread_local ZgelqfWS ws;
+    if (m != ws.cached_m || n != ws.cached_n) {
+        int info = 0, lwork = -1;
+        ws.work.resize(1);
+        g_mkl.zgelqf(&m, &n, a, &lda, tau, ws.work.data(), &lwork, &info);
+        if (info != 0) return info;
+        ws.cached_lwork = static_cast<int>(std::real(ws.work[0]));
+        ws.work.resize(static_cast<std::size_t>(ws.cached_lwork));
+        ws.cached_m = m; ws.cached_n = n;
+    }
+    int info = 0;
+    g_mkl.zgelqf(&m, &n, a, &lda, tau, ws.work.data(), &ws.cached_lwork, &info);
+    return info;
+}
+
+static int mkl_fortran_zunglq(int m, int n, int k,
+    std::complex<double>* a, int lda,
+    const std::complex<double>* tau) {
+    if (!g_mkl.zunglq) return -1;
+    static thread_local ZunglqWS ws;
+    if (m != ws.cached_m || n != ws.cached_n || k != ws.cached_k) {
+        int info = 0, lwork = -1;
+        ws.work.resize(1);
+        g_mkl.zunglq(&m, &n, &k, a, &lda, tau, ws.work.data(), &lwork, &info);
+        if (info != 0) return info;
+        ws.cached_lwork = static_cast<int>(std::real(ws.work[0]));
+        ws.work.resize(static_cast<std::size_t>(ws.cached_lwork));
+        ws.cached_m = m; ws.cached_n = n; ws.cached_k = k;
+    }
+    int info = 0;
+    g_mkl.zunglq(&m, &n, &k, a, &lda, tau, ws.work.data(), &ws.cached_lwork, &info);
+    return info;
+}
 
 py::tuple axis_map(const py::tuple& source, const py::tuple& target) {
     py::dict locs;
@@ -1609,6 +1921,54 @@ struct RunMPSTiming {
 };
 static RunMPSTiming g_run_mps_timing;
 
+// --- Timing for run_mps_all_gates ---
+struct RunMPSAllGatesTiming {
+    std::atomic<long long> call_count{0};
+    std::atomic<long long> total_gates{0};
+    std::atomic<long long> single_gates{0};
+    std::atomic<long long> adj_gates{0};
+    std::atomic<long long> long_range_gates{0};
+    std::atomic<long long> batch_count{0};
+    std::atomic<long long> sequential_count{0};
+    std::atomic<long long> t_extract_us{0};
+    std::atomic<long long> t_compute_us{0};
+    std::atomic<long long> t_writeback_us{0};
+    std::atomic<long long> t_single_us{0};
+    std::atomic<long long> t_adj_us{0};
+    std::atomic<long long> t_long_range_us{0};
+    std::atomic<long long> t_batch_decision_us{0};
+    std::atomic<long long> max_tensor_size{0};
+    // Last call snapshot (non-atomic, for debugging)
+    double last_t_extract = 0.0;
+    double last_t_compute = 0.0;
+    double last_t_writeback = 0.0;
+    double last_t_single = 0.0;
+    double last_t_adj = 0.0;
+    double last_t_long_range = 0.0;
+    double last_t_batch_decision = 0.0;
+    long long last_total_gates = 0;
+    long long last_max_tensor_size = 0;
+};
+static RunMPSAllGatesTiming g_run_mps_all_gates_timing;
+
+// Hybrid QR/SVD debug counters
+static std::atomic<int> g_hybrid_qr_hits{0}, g_hybrid_svd_hits{0}, g_hybrid_qr_tries{0};
+static std::atomic<long long> g_hybrid_last_mn{0};
+
+// Global SVD profiling (always active, thread-safe via atomics)
+struct SVDGlobalProfile {
+    std::atomic<long long> svd_count{0};
+    std::atomic<long long> svd_time_us{0};     // microseconds
+    std::atomic<long long> gemm_time_us{0};
+    std::atomic<long long> copy_time_us{0};
+    std::atomic<long long> largest_m{0};
+    std::atomic<long long> largest_n{0};
+};
+static SVDGlobalProfile g_svd_profile;
+
+// QR timing accumulator
+static std::atomic<long long> g_qr_time_us{0};
+
 // Core computation: adjacent gate split on raw C++ data.
 // Input tensors must be in standard layout:
 //   left:  (left_env, di, bond)       — row-major
@@ -1625,7 +1985,8 @@ static void adjacent_gate_split_core(
     int cutoff_mode,
     int max_bond,
     int renorm,
-    RunMPSTiming* timing = nullptr
+    RunMPSTiming* timing = nullptr,
+    bool use_mkl = false
 ) {
     const std::size_t left_ndim = left.shape.size();
     const std::size_t right_ndim = right.shape.size();
@@ -1644,7 +2005,18 @@ static void adjacent_gate_split_core(
 
     // Step 1: Contract left @ right → temp (left_env, di, dj, right_env)
     auto t_step1_start = std::chrono::high_resolution_clock::now();
-    std::vector<std::complex<double>> temp(left_env * di * dj * right_env);
+    static thread_local std::vector<std::complex<double>> temp_work;
+    static thread_local std::vector<std::complex<double>> a_work;
+    static thread_local std::vector<std::complex<double>> a_col_work;
+    static thread_local std::vector<std::complex<double>> u_work;
+    static thread_local std::vector<std::complex<double>> vh_work;
+    static thread_local std::vector<std::complex<double>> u_col_work;
+    static thread_local std::vector<std::complex<double>> vh_col_work;
+    static thread_local std::vector<double> s_work;
+    static thread_local std::vector<std::complex<double>> gate_gemm_work;  // (k_out, lr)
+
+    temp_work.resize(left_env * di * dj * right_env);
+    std::vector<std::complex<double>>& temp = temp_work;
     {
         const std::complex<double> alpha = 1.0, beta = 0.0;
         scipy_cblas_zgemm(
@@ -1668,154 +2040,267 @@ static void adjacent_gate_split_core(
     // a[l, ol, oor, r] = sum_{il, ir} gate[ol, oor, il, ir] * temp[l, il, ir, r]
     const std::size_t rows = left_env * do_l;
     const std::size_t cols = do_r * right_env;
+    const std::size_t lr = left_env * right_env;   // batch dimension
+    const std::size_t k_out = do_l * do_r;         // = 4 for 2-qubit gate
+    const std::size_t k_in  = di * dj;             // = 4 for 2-qubit gate
 
     auto t_gate_start = std::chrono::high_resolution_clock::now();
-    std::vector<std::complex<double>> a(rows * cols);
-    for (std::size_t l = 0; l < left_env; ++l) {
-        for (std::size_t r = 0; r < right_env; ++r) {
-            for (std::size_t ol = 0; ol < do_l; ++ol) {
-                const std::size_t row = l * do_l + ol;
-                for (std::size_t oor = 0; oor < do_r; ++oor) {
-                    const std::size_t col = oor * right_env + r;
-                    std::complex<double> acc = 0.0;
-                    for (std::size_t il = 0; il < di; ++il) {
-                        for (std::size_t ir = 0; ir < dj; ++ir) {
-                            acc += gate_data[(ol * do_r + oor) * di * dj + il * dj + ir]
-                                 * temp[(l * di + il) * (dj * right_env) + ir * right_env + r];
-                        }
+    a_work.resize(rows * cols);
+    std::vector<std::complex<double>>& a = a_work;
+
+    // GEMM gate contraction: temp (le*di, dj*re) → perm (di*dj, le*re) → gate_gemm (do_l*do_r, le*re) → a (le*do_l, do_r*re)
+    // For small matrices (lr <= 1024), overhead of permutations exceeds GEMM benefit, use scalar loop.
+    // For large matrices (lr > 1024), GEMM+permutes is 3-4x faster.
+    if (k_in <= 16 && lr > 1024) {
+        // Step 2a: Permute temp (left_env*di, dj*right_env) → temp in-place as (di*dj, left_env*right_env)
+        // temp[l*di+il, ir*right_env+r] → permuted[il*dj+ir, l*right_env+r]
+        // We write into a_work (reused below after permute) first, then GEMM into gate_gemm_work.
+        // Use gate_gemm_work as temp_perm buffer, then GEMM back into a_work.
+        gate_gemm_work.resize(k_in * lr);  // temp_perm buffer: (k_in, lr) = (di*dj, le*re)
+        for (std::size_t il = 0; il < di; ++il) {
+            for (std::size_t ir = 0; ir < dj; ++ir) {
+                const std::size_t tp_row = il * dj + ir;
+                for (std::size_t l = 0; l < left_env; ++l) {
+                    const std::size_t t_row = l * di + il;
+                    const std::size_t tp_col_base = l * right_env;
+                    const std::size_t t_col_base = ir * right_env;
+                    for (std::size_t r = 0; r < right_env; ++r) {
+                        gate_gemm_work[tp_row * lr + tp_col_base + r] =
+                            temp[t_row * (dj * right_env) + t_col_base + r];
                     }
-                    a[row * cols + col] = acc;
+                }
+            }
+        }
+
+        // Step 2b: GEMM — gate_2d(k_out, k_in) @ temp_perm(k_in, lr) → a_perm(k_out, lr)
+        // gate_data is (do_l*do_r, di*dj) row-major = (k_out, k_in)
+        const std::complex<double> alpha = 1.0, beta = 0.0;
+        // Store result in a_work temporarily (will permute in-place below)
+        // a_work is (rows, cols) = (le*do_l, do_r*re) = (k_out*le, k_in*re/k_in*le... no)
+        // Actually we need a separate buffer for GEMM output since a has different shape.
+        // Reuse gate_gemm_work: first half as temp_perm (k_in, lr), second half as out (k_out, lr)
+        // But gate_gemm_work has only k_in*lr elements. Use a_work as GEMM output (it's k_out*lr elements).
+        // a_work has rows*cols = le*do_l * do_r*re = le*k_out * re... = k_out * lr elements.
+        scipy_cblas_zgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
+                          static_cast<int>(k_out), static_cast<int>(lr), static_cast<int>(k_in),
+                          &alpha,
+                          gate_data, static_cast<int>(k_in),
+                          gate_gemm_work.data(), static_cast<int>(lr),
+                          &beta,
+                          a.data(), static_cast<int>(lr));
+        // a.data() now has out[k_out, lr] = out[ol*do_r+oor, l*re+r] row-major
+
+        // Step 2c: Permute a (k_out, lr) in-place → a (rows, cols) = (left_env*do_l, do_r*right_env)
+        // a[ol*do_r+oor, l*re+r] → a[l*do_l+ol, oor*re+r]
+        // Must copy to avoid overwriting — use gate_gemm_work as scratch
+        gate_gemm_work.resize(k_out * lr);  // same size as before, safe
+        std::copy(a.begin(), a.end(), gate_gemm_work.begin());
+        for (std::size_t ol = 0; ol < do_l; ++ol) {
+            for (std::size_t oor = 0; oor < do_r; ++oor) {
+                const std::size_t src_row = ol * do_r + oor;
+                const std::size_t src_base = src_row * lr;
+                for (std::size_t l = 0; l < left_env; ++l) {
+                    const std::size_t dst_row = l * do_l + ol;
+                    const std::size_t dst_col_base = oor * right_env;
+                    const std::size_t src_col_base = l * right_env;
+                    for (std::size_t r = 0; r < right_env; ++r) {
+                        a[dst_row * cols + dst_col_base + r] =
+                            gate_gemm_work[src_base + src_col_base + r];
+                    }
+                }
+            }
+        }
+    } else {
+        // Scalar path for small tensors
+        for (std::size_t l = 0; l < left_env; ++l) {
+            for (std::size_t r = 0; r < right_env; ++r) {
+                for (std::size_t ol = 0; ol < do_l; ++ol) {
+                    const std::size_t row = l * do_l + ol;
+                    for (std::size_t oor = 0; oor < do_r; ++oor) {
+                        const std::size_t col = oor * right_env + r;
+                        std::complex<double> acc = 0.0;
+                        for (std::size_t il = 0; il < di; ++il) {
+                            for (std::size_t ir = 0; ir < dj; ++ir) {
+                                acc += gate_data[(ol * do_r + oor) * di * dj + il * dj + ir]
+                                     * temp[(l * di + il) * (dj * right_env) + ir * right_env + r];
+                            }
+                        }
+                        a[row * cols + col] = acc;
+                    }
                 }
             }
         }
     }
     auto t_gate_end = std::chrono::high_resolution_clock::now();
+    g_svd_profile.gemm_time_us += std::chrono::duration_cast<std::chrono::microseconds>(t_gate_end - t_gate_start).count();
 
-    // Step 3: SVD with precheck optimization
-    // When absorb != 0 and keep == minmn (no truncation), use cheaper QR/LQ
-    // decomposition instead of full SVD. This is much faster for large matrices.
+    // Step 3: Hybrid QR/SVD approach
+    // Compute QR first (cheaper). If no truncation would occur (keep == minmn),
+    // use QR result directly. If truncation is needed, fall back to SVD of the
+    // original matrix.  This avoids the expensive SVD for the common case where
+    // all components are above the cutoff threshold.
     auto t_svd_start = std::chrono::high_resolution_clock::now();
     const int m = static_cast<int>(rows);
     const int n = static_cast<int>(cols);
     const int minmn = std::min(m, n);
     bool used_shortcut = false;
+    g_hybrid_qr_tries++;
+    g_hybrid_last_mn = m * n;
 
-    std::vector<double> s(minmn);
-    std::vector<std::complex<double>> u(rows * minmn);
-    std::vector<std::complex<double>> vh(static_cast<std::size_t>(minmn) * cols);
+    // Only attempt QR shortcut when absorb != 0 (left or right).
+    // When absorb == 0 ("both"), we need sqrt(s) from SVD.
+    if (absorb != 0) {
+        auto t_qr0 = std::chrono::high_resolution_clock::now();
+        static thread_local std::vector<std::complex<double>> qr_tau_work;
+        static thread_local std::vector<std::complex<double>> qr_col_work;
 
-    // Precheck: try values-only SVD to check if truncation is needed.
-    // Note: QR/LQ shortcut disabled — produces different numerical results than SVD.
-    // Keeping the values-only check for potential future use (e.g., to skip U/V computation).
-    if (false) {  // Disabled: QR/LQ shortcut not numerically equivalent to SVD for MPS
-        std::vector<std::complex<double>> a_copy = a;  // zgesdd overwrites input
-        std::vector<double> s_precheck(minmn);
-        const int precheck_info = scipy_LAPACKE_zgesdd(
-            LAPACK_ROW_MAJOR, 'N', m, n,
-            a_copy.data(), n, s_precheck.data(),
-            nullptr, 1, nullptr, 1
-        );
-        if (precheck_info == 0) {
-            const std::size_t keep_precheck = choose_keep(
-                s_precheck, cutoff, cutoff_mode, max_bond);
-            svd_profile_record(m, n, static_cast<int>(keep_precheck), minmn, max_bond);
+        // Compute QR of A
+        qr_col_work.resize(static_cast<std::size_t>(m) * n);
+        transpose_rm_to_cm(a.data(), m, n, qr_col_work.data());
+        qr_tau_work.resize(minmn);
+        int info = use_mkl ? mkl_fortran_zgeqrf(m, n, qr_col_work.data(), m, qr_tau_work.data())
+                           : fortran_zgeqrf(m, n, qr_col_work.data(), m, qr_tau_work.data());
 
-            if (keep_precheck == static_cast<std::size_t>(minmn)) {
-                // Full keep: use QR or LQ instead of full SVD
-                used_shortcut = true;
+        if (info == 0) {
+            // Extract R diagonal and sort descending to use as singular value proxy.
+            // Unpivoted QR gives R[i,i] in arbitrary order; sorting makes the
+            // rsum2/abs truncation checks work correctly as with actual singular values.
+            std::vector<double> r_diag(minmn);
+            for (int i = 0; i < minmn; ++i)
+                r_diag[i] = std::abs(qr_col_work[i + i * m]);  // R[i,i] in col-major
+            std::sort(r_diag.begin(), r_diag.end(), std::greater<double>());
 
-                if (absorb == -1) {
-                    // LQ decomposition: A = LQ, absorb into left
-                    std::vector<std::complex<double>> tau(minmn);
-                    const int info_lq = scipy_LAPACKE_zgelqf(
-                        LAPACK_ROW_MAJOR, m, n, a.data(), n, tau.data());
-                    if (info_lq != 0) {
-                        throw std::runtime_error("zgelqf failed in gate_split, info="
-                                                 + std::to_string(info_lq));
+            // Check if truncation would occur using the same logic as choose_keep
+            std::size_t keep = minmn;
+            if (max_bond > 0 && static_cast<std::size_t>(max_bond) < static_cast<std::size_t>(minmn))
+                keep = static_cast<std::size_t>(max_bond);
+            if (cutoff > 0.0) {
+                double total = 0.0;
+                for (int i = 0; i < minmn; ++i) total += r_diag[i] * r_diag[i];
+                if (cutoff_mode == 1) {  // abs
+                    for (int i = minmn - 1; i >= 0; --i) {
+                        if (r_diag[i] >= cutoff) { keep = static_cast<std::size_t>(i + 1); break; }
+                        keep = static_cast<std::size_t>(i);
                     }
-                    // Left = L (m x minmn lower triangular)
-                    left.data.assign(rows * minmn, 0.0);
-                    for (int i = 0; i < m; ++i) {
-                        const int jmax = std::min(i, minmn - 1);
-                        for (int j = 0; j <= jmax; ++j) {
-                            left.data[static_cast<std::size_t>(i) * minmn + j] =
-                                a[static_cast<std::size_t>(i) * n + j];
+                } else if (cutoff_mode == 4) {  // rsum2
+                    double cumsum = 0.0;
+                    for (int i = minmn - 1; i >= 0; --i) {
+                        cumsum += r_diag[i] * r_diag[i];
+                        if (cumsum / total > cutoff) {
+                            keep = static_cast<std::size_t>(i + 1); break;
                         }
                     }
-                    // Right = Q (minmn x n, from rows 0..minmn-1, then zunglq)
-                    right.data.assign(a.begin(),
-                                      a.begin() + static_cast<std::size_t>(minmn) * n);
-                    const int info_q = scipy_LAPACKE_zunglq(
-                        LAPACK_ROW_MAJOR, minmn, n, minmn,
-                        right.data.data(), n, tau.data());
-                    if (info_q != 0) {
-                        throw std::runtime_error("zunglq failed in gate_split, info="
-                                                 + std::to_string(info_q));
-                    }
-                } else {
-                    // QR decomposition: A = QR, absorb into right (absorb == 1)
-                    std::vector<std::complex<double>> tau(minmn);
-                    const int info_qr = scipy_LAPACKE_zgeqrf(
-                        LAPACK_ROW_MAJOR, m, n, a.data(), n, tau.data());
-                    if (info_qr != 0) {
-                        throw std::runtime_error("zgeqrf failed in gate_split, info="
-                                                 + std::to_string(info_qr));
-                    }
-                    // Right = R (minmn x n upper triangular)
-                    right.data.assign(static_cast<std::size_t>(minmn) * cols, 0.0);
-                    for (int i = 0; i < minmn; ++i) {
-                        for (int j = i; j < n; ++j) {
-                            right.data[static_cast<std::size_t>(i) * n + j] =
-                                a[static_cast<std::size_t>(i) * n + j];
+                } else {  // rel, sum2, etc — use same rsum2 logic
+                    double cumsum = 0.0;
+                    for (int i = minmn - 1; i >= 0; --i) {
+                        cumsum += r_diag[i] * r_diag[i];
+                        if (total > 0.0 && cumsum / total > cutoff) {
+                            keep = static_cast<std::size_t>(i + 1); break;
                         }
-                    }
-                    // Left = Q (m x minmn, then zungqr)
-                    left.data.assign(static_cast<std::size_t>(m) * minmn, 0.0);
-                    for (int i = 0; i < m; ++i) {
-                        for (int j = 0; j < minmn; ++j) {
-                            left.data[static_cast<std::size_t>(i) * minmn + j] =
-                                a[static_cast<std::size_t>(i) * n + j];
-                        }
-                    }
-                    const int info_q = scipy_LAPACKE_zungqr(
-                        LAPACK_ROW_MAJOR, m, minmn, minmn,
-                        left.data.data(), minmn, tau.data());
-                    if (info_q != 0) {
-                        throw std::runtime_error("zungqr failed in gate_split, info="
-                                                 + std::to_string(info_q));
                     }
                 }
+                if (max_bond > 0 && static_cast<std::size_t>(max_bond) < keep)
+                    keep = static_cast<std::size_t>(max_bond);
+            }
 
-                // Set shapes
-                const std::size_t keep = static_cast<std::size_t>(minmn);
-                left.shape.clear();
-                if (left_ndim == 3) left.shape = {left_env, do_l, keep};
-                else left.shape = {do_l, keep};
+            if (keep == static_cast<std::size_t>(minmn)) {
+                // No truncation needed — use QR result directly
+                // Extract R (minmn × n) from upper triangle
+                right.data.assign(minmn * n, 0.0);
                 right.shape.clear();
-                if (right_ndim == 3) right.shape = {keep, do_r, right_env};
-                else right.shape = {keep, do_r};
+                if (right_ndim == 3) right.shape = {static_cast<long>(minmn), static_cast<long>(do_r), static_cast<long>(right_env)};
+                else right.shape = {static_cast<long>(minmn), static_cast<long>(do_r)};
+                for (int i = 0; i < minmn; ++i)
+                    for (int j = i; j < n; ++j)
+                        right.data[i * n + j] = qr_col_work[i + j * m];
 
-                if (timing) {
-                    timing->gate_count++;
-                    timing->max_m = std::max(timing->max_m, (long long)m);
-                    timing->max_n = std::max(timing->max_n, (long long)n);
-                    timing->max_minmn = std::max(timing->max_minmn, (long long)minmn);
+                // Form Q explicitly (must happen before stabilization)
+                int info2 = use_mkl ? mkl_fortran_zungqr(m, minmn, minmn, qr_col_work.data(), m, qr_tau_work.data())
+                                   : fortran_zungqr(m, minmn, minmn, qr_col_work.data(), m, qr_tau_work.data());
+                if (info2 == 0) {
+                    // Stabilize: multiply row i of R by phase(R[i,i]), column i of Q by conj(phase)
+                    for (int i = 0; i < minmn; ++i) {
+                        auto d = right.data[i * n + i];
+                        double mag = std::abs(d);
+                        if (mag < 1e-300) continue;
+                        auto phase = d / mag;
+                        auto inv_phase = std::conj(phase);
+                        for (int j = i; j < n; ++j)
+                            right.data[i * n + j] *= phase;
+                        for (int r = 0; r < m; ++r)
+                            qr_col_work[r + i * m] *= inv_phase;
+                    }
+
+                    // Handle absorb direction
+                    if (absorb == 1) {
+                        // absorb="right": left=Q, right=R
+                        left.data.assign(static_cast<std::size_t>(rows) * minmn, 0.0);
+                        left.shape.clear();
+                        if (left_ndim == 3) left.shape = {static_cast<long>(left_env), static_cast<long>(do_l), static_cast<long>(minmn)};
+                        else left.shape = {static_cast<long>(do_l), static_cast<long>(minmn)};
+                        transpose_cm_to_rm(qr_col_work.data(), m, minmn, left.data.data());
+                    } else {
+                        // absorb="left": left=R, right=Q^T
+                        // Swap: left gets R (which is already in right), right gets Q^T
+                        // Actually, for absorb=-1 we need LQ: left=L (lower tri), right=Q
+                        // With QR we have Q, R where A=Q@R. For absorb=-1 we want left=A@Q^H (lower tri-like), right=Q^H
+                        // This is LQ, which is QR of A^T. Let's just fall through to SVD for absorb=-1 for now.
+                        used_shortcut = false;
+                        goto svd_fallback;
+                    }
+                    used_shortcut = true;
+                    g_hybrid_qr_hits++;
+                    auto t_qr1 = std::chrono::high_resolution_clock::now();
+                    g_qr_time_us += std::chrono::duration_cast<std::chrono::microseconds>(t_qr1 - t_qr0).count();
                 }
             }
+            // If truncation needed, fall through to SVD
         }
     }
-
+    svd_fallback:
     if (!used_shortcut) {
-        // Full SVD path
-        const int info = scipy_LAPACKE_zgesdd(
-            LAPACK_ROW_MAJOR, 'S', m, n, a.data(), n,
-            s.data(), u.data(), minmn, vh.data(), n
-        );
+        g_hybrid_svd_hits++;
+        auto t_svd0 = std::chrono::high_resolution_clock::now();
+        s_work.resize(minmn);
+        u_work.resize(static_cast<std::size_t>(rows) * minmn);
+        vh_work.resize(static_cast<std::size_t>(minmn) * cols);
+        a_col_work.resize(static_cast<std::size_t>(m) * n);
+        u_col_work.resize(static_cast<std::size_t>(m) * minmn);
+        vh_col_work.resize(static_cast<std::size_t>(minmn) * n);
+        std::vector<double>& s = s_work;
+        std::vector<std::complex<double>>& u = u_work;
+        std::vector<std::complex<double>>& vh = vh_work;
+        // Full SVD path using Fortran LAPACK (column-major, no LAPACKE copy overhead)
+        transpose_rm_to_cm(a.data(), m, n, a_col_work.data());
+        auto t_svd1 = std::chrono::high_resolution_clock::now();
+        const int info = use_mkl
+            ? mkl_fortran_zgesdd('S', m, n, a_col_work.data(), m, s.data(),
+                                 u_col_work.data(), m, vh_col_work.data(), minmn)
+            : fortran_zgesdd('S', m, n, a_col_work.data(), m, s.data(),
+                             u_col_work.data(), m, vh_col_work.data(), minmn);
+        auto t_svd2 = std::chrono::high_resolution_clock::now();
         if (info != 0) {
             throw std::runtime_error("zgesdd failed in adjacent_gate_split_core, info="
                                      + std::to_string(info));
         }
+        // Convert U and VT back to row-major
+        transpose_cm_to_rm(u_col_work.data(), m, minmn, u.data());
+        transpose_cm_to_rm(vh_col_work.data(), minmn, n, vh.data());
         auto t_svd_end = std::chrono::high_resolution_clock::now();
+
+        // Accumulate global profile (always, thread-safe)
+        {
+            long long svd_us = std::chrono::duration_cast<std::chrono::microseconds>(t_svd2 - t_svd1).count();
+            long long total_us = std::chrono::duration_cast<std::chrono::microseconds>(t_svd_end - t_svd0).count();
+            g_svd_profile.svd_count++;
+            g_svd_profile.svd_time_us += svd_us;
+            g_svd_profile.copy_time_us += (total_us - svd_us);
+            long long cm = m, cn = n;
+            long long prev_m = g_svd_profile.largest_m.load();
+            while (cm > prev_m && !g_svd_profile.largest_m.compare_exchange_weak(prev_m, cm));
+            long long prev_n = g_svd_profile.largest_n.load();
+            while (cn > prev_n && !g_svd_profile.largest_n.compare_exchange_weak(prev_n, cn));
+        }
 
         // Step 4: Truncate
         const std::size_t keep = choose_keep(s, cutoff, cutoff_mode, max_bond);
@@ -1873,6 +2358,68 @@ static void adjacent_gate_split_core(
     }
 }
 
+// ----------------------------------------------------------------
+// Helper: swap two adjacent MPS tensors in-place.
+// Contracts left × right, reshapes with physical indices swapped,
+// SVDs, and writes back. No gate matrix needed — SWAP is implicit.
+// Used by run_mps_gates / run_mps_all_gates for SWAP gate type (type=3).
+// ----------------------------------------------------------------
+static void adjacent_swap_mps_core(
+    MPSTensor& left,
+    MPSTensor& right,
+    int absorb,
+    double cutoff, int cutoff_mode, int max_bond, int renorm
+) {
+    const std::complex<double> alpha = 1.0, beta_c = 0.0;
+
+    const std::size_t dl = (left.shape.size() == 3) ? left.shape[0] : 1;
+    const std::size_t pl = left.shape[left.shape.size() - 2];
+    const std::size_t bond = left.shape[left.shape.size() - 1];
+    const std::size_t pr = right.shape[1];
+    const std::size_t dr = (right.shape.size() == 3) ? right.shape[2] : 1;
+
+    // Contract left × right → temp[dl, pl, pr, dr]
+    std::vector<std::complex<double>> temp(dl * pl * pr * dr);
+    scipy_cblas_zgemm(
+        CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
+        static_cast<int>(dl * pl), static_cast<int>(pr * dr),
+        static_cast<int>(bond),
+        &alpha, left.data.data(), static_cast<int>(bond),
+        right.data.data(), static_cast<int>(pr * dr),
+        &beta_c, temp.data(), static_cast<int>(pr * dr)
+    );
+
+    // Swap physical indices: reshape temp[dl, pl, pr, dr] → mat[dl*pr, pl*dr]
+    const std::size_t rows = dl * pr;
+    const std::size_t cols = pl * dr;
+    std::vector<std::complex<double>> mat(rows * cols);
+    for (std::size_t l = 0; l < dl; ++l)
+        for (std::size_t il = 0; il < pl; ++il)
+            for (std::size_t ir = 0; ir < pr; ++ir)
+                for (std::size_t r = 0; r < dr; ++r)
+                    mat[(l * pr + ir) * cols + il * dr + r] =
+                        temp[(l * pl + il) * (pr * dr) + ir * dr + r];
+
+    // SVD split — matches apply_long_range_gate_on_chain swap loop parameters
+    auto lr = split_matrix_to_pair_result(
+        mat, static_cast<int>(rows), static_cast<int>(cols),
+        {static_cast<py::ssize_t>(dl), static_cast<py::ssize_t>(pr)},
+        {static_cast<py::ssize_t>(pl), static_cast<py::ssize_t>(dr)},
+        absorb, cutoff, cutoff_mode, max_bond, renorm,
+        nullptr, false, false, false
+    );
+
+    const std::size_t left_ndim = left.shape.size();
+    left.data = std::move(lr.left_data);
+    if (left_ndim == 3) left.shape = lr.left_shape;
+    else left.shape = {lr.left_shape[1], lr.left_shape[2]};
+
+    const std::size_t right_ndim = right.shape.size();
+    right.data = std::move(lr.right_data);
+    if (right_ndim == 3) right.shape = lr.right_shape;
+    else right.shape = {lr.right_shape[0], lr.right_shape[1]};
+}
+
 // --- run_mps_gates: process all adjacent gates in C++ ---
 // Input:  tensor_chain = [t0, ..., tN-1] numpy arrays (standard MPS layout)
 //         gate_matrices = list of gate numpy arrays (do_l, do_r, di, dj)
@@ -1888,7 +2435,8 @@ py::list run_mps_gates(
     double cutoff,
     int cutoff_mode,
     int max_bond,
-    int renorm
+    int renorm,
+    py::list gate_types = py::list()  // optional: type=3 means SWAP (no matrix contraction)
 ) {
     // Phase 1: Extract all data (GIL held)
     auto t_p1_start = std::chrono::high_resolution_clock::now();
@@ -1917,6 +2465,15 @@ py::list run_mps_gates(
         auto t = gate_sites[g].cast<py::tuple>();
         sites[g] = {py::cast<std::size_t>(t[0]), py::cast<std::size_t>(t[1])};
     }
+    std::vector<int> gate_types_vec;
+    {
+        const std::size_t gt_len = static_cast<std::size_t>(py::len(gate_types));
+        if (gt_len > 0) {
+            gate_types_vec.reserve(gt_len);
+            for (std::size_t g = 0; g < gt_len; ++g)
+                gate_types_vec.push_back(gate_types[g].cast<int>());
+        }
+    }
 
     // Phase 2: Process gates (release GIL for computation)
     // Check if all gates are pairwise independent (no overlapping sites)
@@ -1933,20 +2490,23 @@ py::list run_mps_gates(
         }
     }
 
-    if (all_independent && n_gates > 1) {
+    // Compute max tensor size for the parallel-vs-sequential heuristic.
+    std::size_t max_tensor_size = 0;
+    for (const auto& t : chain) {
+        max_tensor_size = std::max(max_tensor_size, t.data.size());
+    }
+
+    ensure_mkl_loaded();
+    bool can_use_mkl = g_mkl.loaded && g_mkl.enabled;
+    // MKL path: only for large tensors (> 500K) where current path is sequential with 8T BLIS.
+    // For small/medium tensors, sequential BLIS=8T beats OMP+BLIS=1T overhead.
+    bool mkl_parallel = can_use_mkl && all_independent && n_gates > 1
+                        && max_tensor_size > 500000;
+    bool blis_parallel = !mkl_parallel && all_independent && n_gates > 1
+                         && max_tensor_size >= 100000 && max_tensor_size <= 500000;
+
+    if (mkl_parallel || blis_parallel) {
         // Parallel execution: each gate touches disjoint sites
-        // Reduce BLAS threads to 1 to avoid oversubscription with OMP
-        int saved_blas_threads = 1;
-        #if USE_MKL_THREADS
-        saved_blas_threads = MKL_Get_Max_Threads();
-        MKL_Set_Num_Threads(1);
-        #endif
-        #if USE_BLIS_MT
-        saved_blas_threads = bli_thread_get_num_threads();
-        bli_thread_set_num_threads(1);
-        #endif
-        // LPT scheduling: sort gates by descending estimated cost so dynamic
-        // scheduler assigns the largest tasks first, improving load balance.
         std::vector<std::size_t> order(n_gates);
         std::iota(order.begin(), order.end(), 0);
         std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
@@ -1956,37 +2516,95 @@ py::list run_mps_gates(
             std::size_t cost_b = chain[bi].data.size() * chain[bj].data.size();
             return cost_a > cost_b;
         });
-        {
-            py::gil_scoped_release release;
-            #pragma omp parallel for schedule(dynamic, 1)
+
+        if (mkl_parallel) {
+            // MKL's libiomp5 shared thread pool: concurrent MKL calls share threads.
+            // Two-phase: sequential large gates (MKL=fullT), parallel small gates (BLIS).
+            int mkl_t = std::min(g_mkl.num_threads, omp_get_num_procs());
+            std::vector<std::size_t> large_idx, small_idx;
             for (std::size_t g = 0; g < n_gates; ++g) {
                 std::size_t idx = order[g];
                 auto [si, sj] = sites[idx];
-                adjacent_gate_split_core(
-                    chain[si], chain[sj],
-                    gates[idx].data(),
-                    absorb, cutoff, cutoff_mode, max_bond, renorm,
-                    &g_run_mps_timing
-                );
+                std::size_t tsz = chain[si].data.size() * chain[sj].data.size();
+                if (tsz > 500000) large_idx.push_back(g);
+                else small_idx.push_back(g);
             }
+            {
+                py::gil_scoped_release release;
+                // Phase 1: large gates sequentially with MKL=fullT
+                if (!large_idx.empty()) {
+                    g_mkl.set_num_threads(mkl_t);
+                    for (std::size_t li : large_idx) {
+                        std::size_t idx = order[li];
+                        auto [si, sj] = sites[idx];
+                        if (!gate_types_vec.empty() && gate_types_vec[idx] == 3) {
+                            adjacent_swap_mps_core(chain[si], chain[sj], absorb, cutoff, cutoff_mode, max_bond, renorm);
+                        } else {
+                            adjacent_gate_split_core(chain[si], chain[sj], gates[idx].data(), absorb, cutoff, cutoff_mode, max_bond, renorm, &g_run_mps_timing, true);
+                        }
+                    }
+                }
+                // Phase 2: small gates in parallel with BLIS=1T
+                if (!small_idx.empty()) {
+                    #if USE_BLIS_MT
+                    bli_thread_set_num_threads(1);
+                    #endif
+                    #pragma omp parallel for schedule(dynamic, 1)
+                    for (std::size_t si_idx = 0; si_idx < small_idx.size(); ++si_idx) {
+                        std::size_t idx = order[small_idx[si_idx]];
+                        auto [si, sj] = sites[idx];
+                        if (!gate_types_vec.empty() && gate_types_vec[idx] == 3) {
+                            adjacent_swap_mps_core(chain[si], chain[sj], absorb, cutoff, cutoff_mode, max_bond, renorm);
+                        } else {
+                            adjacent_gate_split_core(chain[si], chain[sj], gates[idx].data(), absorb, cutoff, cutoff_mode, max_bond, renorm, &g_run_mps_timing, false);
+                        }
+                    }
+                    #if USE_BLIS_MT
+                    bli_thread_set_num_threads(8);
+                    #endif
+                }
+            }
+        } else {
+            // BLIS path: reduce BLAS threads to 1 to avoid oversubscription with OMP
+            int saved_blas_threads = 1;
+            #if USE_MKL_THREADS
+            saved_blas_threads = MKL_Get_Max_Threads();
+            MKL_Set_Num_Threads(1);
+            #endif
+            #if USE_BLIS_MT
+            saved_blas_threads = bli_thread_get_num_threads();
+            bli_thread_set_num_threads(1);
+            #endif
+            {
+                py::gil_scoped_release release;
+                #pragma omp parallel for schedule(dynamic, 1)
+                for (std::size_t g = 0; g < n_gates; ++g) {
+                    std::size_t idx = order[g];
+                    auto [si, sj] = sites[idx];
+                    if (!gate_types_vec.empty() && gate_types_vec[idx] == 3) {
+                        adjacent_swap_mps_core(chain[si], chain[sj], absorb, cutoff, cutoff_mode, max_bond, renorm);
+                    } else {
+                        adjacent_gate_split_core(chain[si], chain[sj], gates[idx].data(), absorb, cutoff, cutoff_mode, max_bond, renorm, &g_run_mps_timing);
+                    }
+                }
+            }
+            #if USE_MKL_THREADS
+            MKL_Set_Num_Threads(saved_blas_threads);
+            #endif
+            #if USE_BLIS_MT
+            bli_thread_set_num_threads(saved_blas_threads);
+            #endif
         }
-        #if USE_MKL_THREADS
-        MKL_Set_Num_Threads(saved_blas_threads);
-        #endif
-        #if USE_BLIS_MT
-        bli_thread_set_num_threads(saved_blas_threads);
-        #endif
     } else {
         // Sequential: gates have overlapping sites, must process in order
         py::gil_scoped_release release;
         for (std::size_t g = 0; g < n_gates; ++g) {
             auto [si, sj] = sites[g];
-            adjacent_gate_split_core(
-                chain[si], chain[sj],
-                gates[g].data(),
-                absorb, cutoff, cutoff_mode, max_bond, renorm,
-                &g_run_mps_timing
-            );
+            if (!gate_types_vec.empty() && gate_types_vec[g] == 3) {
+                adjacent_swap_mps_core(chain[si], chain[sj], absorb, cutoff, cutoff_mode, max_bond, renorm);
+            } else {
+                adjacent_gate_split_core(chain[si], chain[sj], gates[g].data(), absorb, cutoff, cutoff_mode, max_bond, renorm, &g_run_mps_timing);
+            }
         }
     }
 
@@ -2029,31 +2647,39 @@ static void canonize_bond_mps(std::vector<MPSTensor>& chain, std::size_t site) {
     const int minmn = std::min(m, n);
     if (minmn == 0) return;
 
-    // QR of left reshaped as (m, n)
-    std::vector<std::complex<double>> tau(minmn);
-    int info_qr = scipy_LAPACKE_zgeqrf(
-        LAPACK_ROW_MAJOR, m, n, left.data.data(), n, tau.data()
-    );
+    static thread_local std::vector<std::complex<double>> left_col_work;
+    static thread_local std::vector<std::complex<double>> tau_work;
+    static thread_local std::vector<std::complex<double>> R_work;
+    static thread_local std::vector<std::complex<double>> Q_col_work;
+    static thread_local std::vector<std::complex<double>> new_right_work;
+
+    const auto mn = static_cast<std::size_t>(m) * static_cast<std::size_t>(n);
+    left_col_work.resize(mn);
+    transpose_rm_to_cm(left.data.data(), m, n, left_col_work.data());
+
+    // QR of left reshaped as (m, n) in column-major
+    tau_work.resize(minmn);
+    int info_qr = fortran_zgeqrf(m, n, left_col_work.data(), m, tau_work.data());
     if (info_qr != 0) return;
 
-    // Extract R (minmn × n upper triangular)
-    std::vector<std::complex<double>> R(static_cast<std::size_t>(minmn) * n, 0.0);
-    for (int i = 0; i < minmn; ++i)
-        for (int j = i; j < n; ++j)
-            R[static_cast<std::size_t>(i) * n + j] =
-                left.data[static_cast<std::size_t>(i) * n + j];
+    // Extract R (minmn × n upper triangular) from col-major result
+    R_work.resize(static_cast<std::size_t>(minmn) * n);
+    std::fill(R_work.begin(), R_work.end(), 0.0);
+    for (int i = 0; i < minmn; ++i) {
+        for (int j = i; j < n; ++j) {
+            R_work[static_cast<std::size_t>(i) * n + j] =
+                left_col_work[static_cast<std::size_t>(j) * m + i];
+        }
+    }
 
-    // Form Q
-    std::vector<std::complex<double>> Q_work(static_cast<std::size_t>(m) * minmn);
-    for (int i = 0; i < m; ++i)
-        for (int j = 0; j < minmn; ++j)
-            Q_work[static_cast<std::size_t>(i) * minmn + j] =
-                left.data[static_cast<std::size_t>(i) * n + j];
-    scipy_LAPACKE_zungqr(LAPACK_ROW_MAJOR, m, minmn, minmn,
-                          Q_work.data(), minmn, tau.data());
+    // Form Q from first minmn columns (contiguous in col-major)
+    Q_col_work.resize(static_cast<std::size_t>(m) * minmn);
+    std::copy_n(left_col_work.data(), static_cast<std::size_t>(m) * minmn, Q_col_work.data());
+    fortran_zungqr(m, minmn, minmn, Q_col_work.data(), m, tau_work.data());
 
-    // Update left tensor
-    left.data = std::move(Q_work);
+    // Convert Q back to row-major and update left tensor
+    left.data.resize(static_cast<std::size_t>(m) * minmn);
+    transpose_cm_to_rm(Q_col_work.data(), m, minmn, left.data.data());
     if (left_ndim == 3) {
         left.shape = {static_cast<py::ssize_t>(left_env),
                       static_cast<py::ssize_t>(left_phys),
@@ -2065,14 +2691,14 @@ static void canonize_bond_mps(std::vector<MPSTensor>& chain, std::size_t site) {
 
     // Multiply R × right → new_right
     const int right_cols = static_cast<int>(right_phys * right_env);
-    std::vector<std::complex<double>> new_right(static_cast<std::size_t>(minmn) * right_phys * right_env);
+    new_right_work.resize(static_cast<std::size_t>(minmn) * right_phys * right_env);
     const std::complex<double> alpha = 1.0, beta = 0.0;
     scipy_cblas_zgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
                       minmn, right_cols, n, &alpha,
-                      R.data(), n, right.data.data(), right_cols,
-                      &beta, new_right.data(), right_cols);
+                      R_work.data(), n, right.data.data(), right_cols,
+                      &beta, new_right_work.data(), right_cols);
 
-    right.data = std::move(new_right);
+    right.data = std::move(new_right_work);
     if (right_ndim == 3) {
         right.shape = {static_cast<py::ssize_t>(minmn),
                        static_cast<py::ssize_t>(right_phys),
@@ -2240,99 +2866,93 @@ static void right_canonize_site_mps(std::vector<MPSTensor>& chain, std::size_t s
     auto& ts = chain[site];
     auto& left = chain[site - 1];
 
-    // ts layout: (lb, phys, rb) for interior, or (phys, rb) for right_end
+    // ts layout: (lb, phys, rb) for interior, or (lb, phys) for right_end
     const std::size_t ts_ndim = ts.shape.size();
     std::size_t lb, phys, rb;
     if (ts_ndim == 3) {
         lb = ts.shape[0]; phys = ts.shape[1]; rb = ts.shape[2];
     } else {
-        // right_end: (phys, rb) — lb=1
-        lb = 1; phys = ts.shape[0]; rb = ts.shape[1];
+        // right_end: (lb, phys)
+        lb = ts.shape[0]; phys = ts.shape[1]; rb = 1;
     }
 
     // left layout: (ll, pl, lb) for interior, or (pl, lb) for left_end
     const std::size_t left_ndim = left.shape.size();
     const std::size_t left_last = left.shape[left_ndim - 1];  // should == lb
 
-    // LQ decomposition of ts reshaped as (lb, phys*rb)
+    // LQ of A (m × n) using LAPACKE row-major interface.
+    // ts.data is already row-major — no layout conversion needed.
+    // LAPACKE stores reflectors in the first minmn rows, which ARE contiguous
+    // in row-major, so a simple copy_n correctly seeds zunglq.
+    // Result: Q (minmn × n) stays in ts; L (m × minmn) absorbs into chain[site-1].
     const int m = static_cast<int>(lb);
     const int n = static_cast<int>(phys * rb);
     const int minmn = std::min(m, n);
     if (minmn == 0) return;
 
-    // ts data is already row-major (lb, phys*rb)
-    // LQ: A = L × Q
-    // zgelqf computes LQ factorization: A = L × Q
-    // Then zunglq forms the explicit Q matrix
-    std::vector<std::complex<double>> tau_lq(minmn);
+    // LAPACK_ROW_MAJOR = 101 (standard, no header needed)
+    static constexpr int LAPACK_ROW_MAJOR_VAL = 101;
+
+    static thread_local std::vector<std::complex<double>> ts_col_work;  // A working copy
+    static thread_local std::vector<std::complex<double>> tau_lq_work;
+    static thread_local std::vector<std::complex<double>> L_work;
+    static thread_local std::vector<std::complex<double>> Q_col_work;
+    static thread_local std::vector<std::complex<double>> new_left_work;
+
+    // Working copy of A (m × n) row-major
+    ts_col_work.assign(ts.data.begin(), ts.data.end());
+
+    // LQ of A (m × n) in row-major, lda = n
+    tau_lq_work.resize(minmn);
     int info_lq = scipy_LAPACKE_zgelqf(
-        LAPACK_ROW_MAJOR, m, n, ts.data.data(), n, tau_lq.data()
-    );
+        LAPACK_ROW_MAJOR_VAL, m, n, ts_col_work.data(), n, tau_lq_work.data());
     if (info_lq != 0) return;
 
-    // Extract L: (m × minmn) lower trapezoidal from ts
-    // After zgelqf, L is stored in the lower triangle and Q in the upper
-    // For row-major: L(i,j) for j <= i is in ts[i*n + j]
-    std::vector<std::complex<double>> L(static_cast<std::size_t>(m) * minmn, 0.0);
+    // Extract L (m × minmn) lower triangular from row-major result
+    // A[i,j] for i >= j stored at ts_col_work[i*n + j]
+    L_work.resize(static_cast<std::size_t>(m) * minmn);
+    std::fill(L_work.begin(), L_work.end(), 0.0);
     for (int i = 0; i < m; ++i) {
-        int j_max = std::min(i + 1, minmn);
-        for (int j = 0; j < j_max; ++j)
-            L[static_cast<std::size_t>(i) * minmn + j] =
-                ts.data[static_cast<std::size_t>(i) * n + j];
+        for (int j = 0; j <= std::min(i, minmn - 1); ++j) {
+            L_work[static_cast<std::size_t>(i) * minmn + j] =
+                ts_col_work[static_cast<std::size_t>(i) * n + j];
+        }
     }
 
-    // Form explicit Q from the LQ factorization
-    // Q is (minmn, n)
-    std::vector<std::complex<double>> Q_work(static_cast<std::size_t>(minmn) * n);
-    // Copy the relevant part for zunglq
-    for (int i = 0; i < minmn; ++i)
-        for (int j = 0; j < n; ++j)
-            Q_work[static_cast<std::size_t>(i) * n + j] =
-                ts.data[static_cast<std::size_t>(i) * n + j];
-    scipy_LAPACKE_zunglq(LAPACK_ROW_MAJOR, minmn, n, minmn,
-                          Q_work.data(), n, tau_lq.data());
+    // Form Q (minmn × n) from first minmn rows of ts_col_work.
+    // In row-major the first minmn rows are contiguous: positions 0..minmn*n-1.
+    Q_col_work.resize(static_cast<std::size_t>(minmn) * n);
+    std::copy_n(ts_col_work.data(), static_cast<std::size_t>(minmn) * n, Q_col_work.data());
+    scipy_LAPACKE_zunglq(
+        LAPACK_ROW_MAJOR_VAL, minmn, n, minmn, Q_col_work.data(), n, tau_lq_work.data());
 
-    // Update ts: Q reshaped to (k=minmn, phys, rb) or (phys, rb) for right_end case
-    // Actually ts was (lb, phys, rb) → now (minmn, phys, rb)
-    // But Q is (minmn, phys*rb), so reshape:
-    ts.data = std::move(Q_work);
+    // ts.data = Q (minmn × n) row-major
+    ts.data.resize(static_cast<std::size_t>(minmn) * n);
+    std::copy_n(Q_col_work.data(), static_cast<std::size_t>(minmn) * n, ts.data.data());
     if (ts_ndim == 3) {
         ts.shape = {static_cast<py::ssize_t>(minmn),
                     static_cast<py::ssize_t>(phys),
                     static_cast<py::ssize_t>(rb)};
     } else {
-        // right_end was (phys, rb) with lb=1, now could be (1, phys, rb) or (minmn, phys, rb)
-        // For right_end with lb=1, minmn = min(1, phys*rb) = 1
-        // Keep as (phys, rb) — the minmn=1 factor gets absorbed
-        // Actually Q is (1, phys*rb), which should be (phys, rb) reshaped
-        // No — Q is (minmn, n) = (1, phys*rb). For right_end, we want (phys, rb).
-        // Since minmn=1, we can just keep (1, phys*rb) as phys, rb... no
-        // The layout for right_end is (phys, rb). After LQ with m=1:
-        // L is (1,1), Q is (1, phys*rb). site should be Q reshaped as (phys, rb)?
-        // No — Q is (1, phys*rb) but the new left bond is minmn=1.
-        // So ts = (1, phys, rb) — but we started with 2D (phys, rb).
-        // For consistency, keep 2D: Q data is (1, phys*rb), first dim is trivially 1
-        ts.shape = {static_cast<py::ssize_t>(phys),
-                    static_cast<py::ssize_t>(rb)};
-        // Data is already in (1, phys*rb) layout which equals (phys*rb) = (phys, rb) flattened
+        // right_end: (minmn, phys)
+        ts.shape = {static_cast<py::ssize_t>(minmn),
+                    static_cast<py::ssize_t>(phys)};
     }
 
-    // Update left: left × L → new_left
-    // left is (..., left_last) where left_last = lb
-    // L is (lb, minmn) — wait, L is (m, minmn) = (lb, minmn)
-    // new_left = left_reshaped × L: (ll*pl, lb) × (lb, minmn) → (ll*pl, minmn)
+    // Update left: left_reshaped × L → new_left
+    // left is row-major (left_rows, left_last) where left_last = lb = m
+    // L_work is row-major (m, minmn) — already stored that way above
     const std::size_t left_rows = left.data.size() / left_last;
-    const int left_cols_new = minmn;
-    std::vector<std::complex<double>> new_left(left_rows * minmn);
+    new_left_work.resize(left_rows * minmn);
     const std::complex<double> alpha = 1.0, beta = 0.0;
     scipy_cblas_zgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
-                      static_cast<int>(left_rows), left_cols_new,
+                      static_cast<int>(left_rows), minmn,
                       static_cast<int>(left_last), &alpha,
                       left.data.data(), static_cast<int>(left_last),
-                      L.data(), minmn,
-                      &beta, new_left.data(), left_cols_new);
+                      L_work.data(), minmn,
+                      &beta, new_left_work.data(), minmn);
 
-    left.data = std::move(new_left);
+    left.data = std::move(new_left_work);
     left.shape[left_ndim - 1] = static_cast<py::ssize_t>(minmn);
 }
 
@@ -2538,46 +3158,8 @@ static void apply_long_range_gate_on_chain(
     }
 
     // --- Canonicalize gate pair before gate step ---
-    {
-        auto& left = chain[i];
-        auto& right = chain[i + 1];
-        // QR of left, absorb R into right (canonize_bond_left for MPSTensor)
-        const std::size_t left_ndim = left.shape.size();
-        const std::size_t left_env = (left_ndim == 3) ? left.shape[0] : 1;
-        const std::size_t left_phys = left.shape[left_ndim - 2];
-        const std::size_t bond = left.shape[left_ndim - 1];
-        const std::size_t right_ndim = right.shape.size();
-        const std::size_t right_phys = right.shape[1];
-        const std::size_t right_env = (right_ndim == 3) ? right.shape[2] : 1;
-        const int m = static_cast<int>(left_env * left_phys);
-        const int n = static_cast<int>(bond);
-        const int minmn = std::min(m, n);
-        if (minmn > 0) {
-            std::vector<std::complex<double>> tau(minmn);
-            scipy_LAPACKE_zgeqrf(LAPACK_ROW_MAJOR, m, n, left.data.data(), n, tau.data());
-            std::vector<std::complex<double>> R(static_cast<std::size_t>(minmn) * n, 0.0);
-            for (int ii = 0; ii < minmn; ++ii)
-                for (int jj = ii; jj < n; ++jj)
-                    R[static_cast<std::size_t>(ii) * n + jj] = left.data[static_cast<std::size_t>(ii) * n + jj];
-            std::vector<std::complex<double>> Q_work(static_cast<std::size_t>(m) * minmn);
-            for (int ii = 0; ii < m; ++ii)
-                for (int jj = 0; jj < minmn; ++jj)
-                    Q_work[static_cast<std::size_t>(ii) * minmn + jj] = left.data[static_cast<std::size_t>(ii) * n + jj];
-            scipy_LAPACKE_zungqr(LAPACK_ROW_MAJOR, m, minmn, minmn, Q_work.data(), minmn, tau.data());
-            left.data = std::move(Q_work);
-            if (left_ndim == 3) left.shape = {static_cast<py::ssize_t>(left_env), static_cast<py::ssize_t>(left_phys), static_cast<py::ssize_t>(minmn)};
-            else left.shape = {static_cast<py::ssize_t>(left_phys), static_cast<py::ssize_t>(minmn)};
-            const int right_cols = static_cast<int>(right_phys * right_env);
-            std::vector<std::complex<double>> new_right(static_cast<std::size_t>(minmn) * right_phys * right_env);
-            scipy_cblas_zgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
-                              minmn, right_cols, n, &alpha,
-                              R.data(), n, right.data.data(), right_cols,
-                              &beta_c, new_right.data(), right_cols);
-            right.data = std::move(new_right);
-            if (right_ndim == 3) right.shape = {static_cast<py::ssize_t>(minmn), static_cast<py::ssize_t>(right_phys), static_cast<py::ssize_t>(right_env)};
-            else right.shape = {static_cast<py::ssize_t>(minmn), static_cast<py::ssize_t>(right_phys)};
-        }
-    }
+    // Use optimized canonize_bond_mps (Fortran QR + thread_local buffer reuse)
+    canonize_bond_mps(chain, static_cast<std::size_t>(i));
 
     // --- Gate step ---
     adjacent_gate_split_core(
@@ -2716,6 +3298,8 @@ py::list run_mps_all_gates(
     const std::size_t n_sites = py::len(tensor_chain);
     const std::size_t n_gates = py::len(gate_matrices);
 
+    auto t_extract_start = std::chrono::high_resolution_clock::now();
+
     // Phase 1: Extract all data
     std::vector<MPSTensor> chain(n_sites);
     for (std::size_t s = 0; s < n_sites; ++s) {
@@ -2749,69 +3333,280 @@ py::list run_mps_all_gates(
         gate_infos[g].type = gate_types[g].cast<int>();
     }
 
-    // Phase 2: Process gates sequentially
+    auto t_extract_end = std::chrono::high_resolution_clock::now();
+
+    // Phase 2: Process gates.  Adjacent gates that are pairwise independent
+    // are processed in parallel with OpenMP (same logic as run_mps_gates).
+    auto t_compute_start = std::chrono::high_resolution_clock::now();
+    long long local_single_gates = 0;
+    long long local_adj_gates = 0;
+    long long local_long_range_gates = 0;
+    long long local_batch_count = 0;
+    long long local_sequential_count = 0;
+    double local_t_single = 0.0;
+    double local_t_adj = 0.0;
+    double local_t_long_range = 0.0;
+    double local_t_batch_decision = 0.0;
+    std::size_t local_max_tensor_size = 0;
     {
         py::gil_scoped_release release;
-        for (std::size_t g = 0; g < n_gates; ++g) {
-            const auto& gi = gate_infos[g];
-            if (gi.type == 0) {
-                // Single-qubit gate: contract gate with tensor in-place
-                auto& T = chain[gi.i];
-                const auto& G = gates[g];
-                const std::size_t ndim = T.shape.size();
-                std::size_t left_dim = 1, phys_dim, right_dim = 1;
-                if (ndim == 3) {
-                    left_dim = T.shape[0]; phys_dim = T.shape[1]; right_dim = T.shape[2];
-                } else if (ndim == 2) {
-                    if (gi.i == 0) { phys_dim = T.shape[0]; right_dim = T.shape[1]; }
-                    else { left_dim = T.shape[0]; phys_dim = T.shape[1]; }
-                } else {
-                    phys_dim = T.shape[0];
-                }
-                if (phys_dim == 2 && G.size() == 4) {
-                    std::vector<std::complex<double>> new_data(T.data.size());
-                    for (std::size_t l = 0; l < left_dim; ++l)
-                        for (std::size_t r = 0; r < right_dim; ++r) {
-                            auto t0 = T.data[l * phys_dim * right_dim + 0 * right_dim + r];
-                            auto t1 = T.data[l * phys_dim * right_dim + 1 * right_dim + r];
-                            new_data[l * phys_dim * right_dim + 0 * right_dim + r] =
-                                G[0] * t0 + G[1] * t1;
-                            new_data[l * phys_dim * right_dim + 1 * right_dim + r] =
-                                G[2] * t0 + G[3] * t1;
-                        }
-                    T.data = std::move(new_data);
-                } else {
-                    std::vector<std::complex<double>> new_data(left_dim * phys_dim * right_dim);
-                    const std::complex<double> al = 1.0, be = 0.0;
-                    for (std::size_t l = 0; l < left_dim; ++l) {
-                        scipy_cblas_zgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
-                            static_cast<int>(phys_dim), static_cast<int>(right_dim),
-                            static_cast<int>(phys_dim), &al,
-                            G.data(), static_cast<int>(phys_dim),
-                            T.data.data() + l * phys_dim * right_dim,
-                            static_cast<int>(right_dim),
-                            &be, new_data.data() + l * phys_dim * right_dim,
-                            static_cast<int>(right_dim));
+        std::size_t g = 0;
+        while (g < n_gates) {
+            // Fast path: single gate (not adjacent, last gate, or next not adjacent)
+            if (gate_infos[g].type != 1 || g + 1 >= n_gates || gate_infos[g + 1].type != 1) {
+                const auto& gi = gate_infos[g];
+                auto t_gate_start = std::chrono::high_resolution_clock::now();
+                if (gi.type == 0) {
+                    ++local_single_gates;
+                    auto& T = chain[gi.i];
+                    const auto& G = gates[g];
+                    const std::size_t ndim = T.shape.size();
+                    std::size_t left_dim = 1, phys_dim, right_dim = 1;
+                    if (ndim == 3) {
+                        left_dim = T.shape[0]; phys_dim = T.shape[1]; right_dim = T.shape[2];
+                    } else if (ndim == 2) {
+                        if (gi.i == 0) { phys_dim = T.shape[0]; right_dim = T.shape[1]; }
+                        else { left_dim = T.shape[0]; phys_dim = T.shape[1]; }
+                    } else {
+                        phys_dim = T.shape[0];
                     }
-                    T.data = std::move(new_data);
+                    if (phys_dim == 2 && G.size() == 4) {
+                        // In-place update avoids allocation for the common single-qubit case
+                        for (std::size_t l = 0; l < left_dim; ++l)
+                            for (std::size_t r = 0; r < right_dim; ++r) {
+                                auto t0 = T.data[l * phys_dim * right_dim + 0 * right_dim + r];
+                                auto t1 = T.data[l * phys_dim * right_dim + 1 * right_dim + r];
+                                T.data[l * phys_dim * right_dim + 0 * right_dim + r] =
+                                    G[0] * t0 + G[1] * t1;
+                                T.data[l * phys_dim * right_dim + 1 * right_dim + r] =
+                                    G[2] * t0 + G[3] * t1;
+                            }
+                    } else {
+                        std::vector<std::complex<double>> new_data(left_dim * phys_dim * right_dim);
+                        const std::complex<double> al = 1.0, be = 0.0;
+                        for (std::size_t l = 0; l < left_dim; ++l) {
+                            scipy_cblas_zgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS,
+                                static_cast<int>(phys_dim), static_cast<int>(right_dim),
+                                static_cast<int>(phys_dim), &al,
+                                G.data(), static_cast<int>(phys_dim),
+                                T.data.data() + l * phys_dim * right_dim,
+                                static_cast<int>(right_dim),
+                                &be, new_data.data() + l * phys_dim * right_dim,
+                                static_cast<int>(right_dim));
+                        }
+                        T.data = std::move(new_data);
+                    }
+                } else if (gi.type == 1) {
+                    ++local_adj_gates;
+                    adjacent_gate_split_core(
+                        chain[gi.i], chain[gi.j],
+                        gates[g].data(),
+                        absorb, cutoff, cutoff_mode, max_bond, renorm,
+                        nullptr
+                    );
+                } else if (gi.type == 3) {
+                    ++local_adj_gates;
+                    adjacent_swap_mps_core(
+                        chain[gi.i], chain[gi.j],
+                        absorb, cutoff, cutoff_mode, max_bond, renorm
+                    );
+                } else {
+                    ++local_long_range_gates;
+                    apply_long_range_gate_on_chain(
+                        chain, static_cast<int>(n_sites), gates[g], gi.i, gi.j,
+                        absorb, cutoff, cutoff_mode, max_bond, renorm
+                    );
                 }
-            } else if (gi.type == 1) {
-                // Adjacent 2-qubit gate
-                adjacent_gate_split_core(
-                    chain[gi.i], chain[gi.j],
-                    gates[g].data(),
-                    absorb, cutoff, cutoff_mode, max_bond, renorm,
-                    nullptr
-                );
+                auto t_gate_end = std::chrono::high_resolution_clock::now();
+                double dt = std::chrono::duration<double>(t_gate_end - t_gate_start).count();
+                if (gi.type == 0) local_t_single += dt;
+                else if (gi.type == 1) local_t_adj += dt;
+                else local_t_long_range += dt;
+                ++g;
+                continue;
+            }
+
+            // Try to gather a batch of consecutive adjacent gates.
+            auto t_batch_decision_start = std::chrono::high_resolution_clock::now();
+            std::size_t batch_end = g;
+            while (batch_end < n_gates && gate_infos[batch_end].type == 1) {
+                ++batch_end;
+            }
+            const std::size_t batch_size = batch_end - g;
+
+            // Check pairwise independence within the batch.
+            bool all_independent = true;
+            if (batch_size > 1) {
+                for (std::size_t a = g; a < batch_end && all_independent; ++a) {
+                    for (std::size_t b = a + 1; b < batch_end && all_independent; ++b) {
+                        const auto& ga = gate_infos[a];
+                        const auto& gb = gate_infos[b];
+                        if (ga.i == gb.i || ga.i == gb.j || ga.j == gb.i || ga.j == gb.j) {
+                            all_independent = false;
+                        }
+                    }
+                }
+            }
+
+            // Parallel OMP helps only when individual SVDs are large enough to
+            // amortise fork/join overhead.  With MKL (libiomp5), we can parallelize
+            // regardless of tensor size since MKL threads are independent from our OMP.
+            // Without MKL, skip parallelism for very small (<1000) or very large (>500K) tensors.
+            static const bool force_sequential = []() {
+                const char* v = std::getenv("QUIMB_USE_TENSOR_CXX_RUN_MPS_ALL_SEQ");
+                return v && v[0] == '1';
+            }();
+            static const bool force_parallel = []() {
+                const char* v = std::getenv("QUIMB_USE_TENSOR_CXX_RUN_MPS_ALL_PAR");
+                return v && v[0] == '1';
+            }();
+            ensure_mkl_loaded();
+            bool can_use_mkl_here = g_mkl.loaded && g_mkl.enabled;
+            for (const auto& t : chain) {
+                local_max_tensor_size = std::max(local_max_tensor_size, t.data.size());
+            }
+            // Decision logic:
+            // - Small tensors (<100K): always sequential (BLIS=8T is faster than OMP+BLIS=1T)
+            // - Medium tensors (100K-500K): BLIS=1T + OMP parallel
+            // - Large tensors (>500K) with MKL: MKL=4T + OMP parallel (new path)
+            // - Large tensors (>500K) without MKL: sequential with 8T BLIS
+            bool use_sequential;
+            if (force_sequential) {
+                use_sequential = true;
+            } else if (force_parallel) {
+                use_sequential = false;
+            } else if (local_max_tensor_size > 500000) {
+                // Large tensors: only parallelize if MKL is available
+                use_sequential = !can_use_mkl_here;
+            } else if (local_max_tensor_size < 100000) {
+                // Small tensors: BLIS=8T sequential beats OMP overhead
+                use_sequential = true;
             } else {
-                // Long-range 2-qubit gate: forward swaps + gate + backward swaps
-                apply_long_range_gate_on_chain(
-                    chain, static_cast<int>(n_sites), gates[g], gi.i, gi.j,
-                    absorb, cutoff, cutoff_mode, max_bond, renorm
-                );
+                // Medium tensors (100K-500K): use BLIS=1T + OMP parallel
+                use_sequential = false;
+            }
+            auto t_batch_decision_end = std::chrono::high_resolution_clock::now();
+            local_t_batch_decision += std::chrono::duration<double>(t_batch_decision_end - t_batch_decision_start).count();
+
+            if (!use_sequential && all_independent && batch_size > 1) {
+                // LPT scheduling
+                std::vector<std::size_t> order(batch_size);
+                std::iota(order.begin(), order.end(), 0);
+                std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                    const auto& ga = gate_infos[g + a];
+                    const auto& gb = gate_infos[g + b];
+                    std::size_t cost_a = chain[ga.i].data.size() * chain[ga.j].data.size();
+                    std::size_t cost_b = chain[gb.i].data.size() * chain[gb.j].data.size();
+                    return cost_a > cost_b;
+                });
+
+                // For medium tensors (1K-500K): use proven BLIS=1T + OMP path
+                // For large tensors (>500K): use MKL=NT + reduced OMP
+                bool use_mkl_for_this_batch = can_use_mkl_here && local_max_tensor_size > 500000;
+
+                auto t_batch_exec_start = std::chrono::high_resolution_clock::now();
+                if (use_mkl_for_this_batch) {
+                    // MKL's libiomp5 uses a shared thread pool: concurrent MKL calls
+                    // share the same pool, so parallel MKL calls get few threads each.
+                    // Strategy: sequential for large gates (MKL=fullT), parallel for small.
+                    int mkl_t = std::min(g_mkl.num_threads, omp_get_num_procs());
+                    std::vector<std::size_t> large_idx, small_idx;
+                    for (std::size_t idx = 0; idx < batch_size; ++idx) {
+                        std::size_t off = g + order[idx];
+                        const auto& gi = gate_infos[off];
+                        std::size_t tsz = chain[gi.i].data.size() * chain[gi.j].data.size();
+                        if (tsz > 500000) large_idx.push_back(idx);
+                        else small_idx.push_back(idx);
+                    }
+                    // Phase 1: large gates sequentially with MKL=fullT
+                    if (!large_idx.empty()) {
+                        g_mkl.set_num_threads(mkl_t);
+                        for (std::size_t li : large_idx) {
+                            std::size_t off = g + order[li];
+                            const auto& gi = gate_infos[off];
+                            if (gi.type == 3) {
+                                adjacent_swap_mps_core(chain[gi.i], chain[gi.j], absorb, cutoff, cutoff_mode, max_bond, renorm);
+                            } else {
+                                adjacent_gate_split_core(chain[gi.i], chain[gi.j], gates[off].data(), absorb, cutoff, cutoff_mode, max_bond, renorm, nullptr, true);
+                            }
+                        }
+                    }
+                    // Phase 2: small gates in parallel with BLIS
+                    if (!small_idx.empty()) {
+                        #if USE_BLIS_MT
+                        int saved_bt = bli_thread_get_num_threads();
+                        bli_thread_set_num_threads(1);
+                        #endif
+                        #pragma omp parallel for schedule(dynamic, 1)
+                        for (std::size_t si = 0; si < small_idx.size(); ++si) {
+                            std::size_t off = g + order[small_idx[si]];
+                            const auto& gi = gate_infos[off];
+                            if (gi.type == 3) {
+                                adjacent_swap_mps_core(chain[gi.i], chain[gi.j], absorb, cutoff, cutoff_mode, max_bond, renorm);
+                            } else {
+                                adjacent_gate_split_core(chain[gi.i], chain[gi.j], gates[off].data(), absorb, cutoff, cutoff_mode, max_bond, renorm, nullptr, false);
+                            }
+                        }
+                        #if USE_BLIS_MT
+                        bli_thread_set_num_threads(saved_bt);
+                        #endif
+                    }
+                } else {
+                    // BLIS path: reduce BLAS threads to 1 to avoid oversubscription
+                    int saved_blas_threads = 1;
+                    #if USE_MKL_THREADS
+                    saved_blas_threads = MKL_Get_Max_Threads();
+                    MKL_Set_Num_Threads(1);
+                    #endif
+                    #if USE_BLIS_MT
+                    saved_blas_threads = bli_thread_get_num_threads();
+                    bli_thread_set_num_threads(1);
+                    #endif
+
+                    #pragma omp parallel for schedule(dynamic, 1)
+                    for (std::size_t idx = 0; idx < batch_size; ++idx) {
+                        std::size_t off = g + order[idx];
+                        const auto& gi = gate_infos[off];
+                        if (gi.type == 3) {
+                            adjacent_swap_mps_core(chain[gi.i], chain[gi.j], absorb, cutoff, cutoff_mode, max_bond, renorm);
+                        } else {
+                            adjacent_gate_split_core(chain[gi.i], chain[gi.j], gates[off].data(), absorb, cutoff, cutoff_mode, max_bond, renorm, nullptr);
+                        }
+                    }
+
+                    #if USE_MKL_THREADS
+                    MKL_Set_Num_Threads(saved_blas_threads);
+                    #endif
+                    #if USE_BLIS_MT
+                    bli_thread_set_num_threads(saved_blas_threads);
+                    #endif
+                }
+                auto t_batch_exec_end = std::chrono::high_resolution_clock::now();
+                local_t_adj += std::chrono::duration<double>(t_batch_exec_end - t_batch_exec_start).count();
+                local_adj_gates += static_cast<long long>(batch_size);
+                ++local_batch_count;
+                g = batch_end;
+            } else {
+                // Sequential fallback for dependent, singleton, or forced sequential batch.
+                auto t_seq_start = std::chrono::high_resolution_clock::now();
+                for (std::size_t off = g; off < batch_end; ++off) {
+                    const auto& gi = gate_infos[off];
+                    if (gi.type == 3) {
+                        adjacent_swap_mps_core(chain[gi.i], chain[gi.j], absorb, cutoff, cutoff_mode, max_bond, renorm);
+                    } else {
+                        adjacent_gate_split_core(chain[gi.i], chain[gi.j], gates[off].data(), absorb, cutoff, cutoff_mode, max_bond, renorm, nullptr);
+                    }
+                }
+                auto t_seq_end = std::chrono::high_resolution_clock::now();
+                local_t_adj += std::chrono::duration<double>(t_seq_end - t_seq_start).count();
+                local_adj_gates += static_cast<long long>(batch_size);
+                ++local_sequential_count;
+                g = batch_end;
             }
         }
     }
+
+    auto t_compute_end = std::chrono::high_resolution_clock::now();
 
     // Phase 3: Write back
     py::list result;
@@ -2819,7 +3614,1885 @@ py::list run_mps_all_gates(
         result.append(py::array_t<std::complex<double>>(
             chain[s].shape, chain[s].data.data()));
     }
+    auto t_writeback_end = std::chrono::high_resolution_clock::now();
+
+    double extract_s = std::chrono::duration<double>(t_extract_end - t_extract_start).count();
+    double compute_s = std::chrono::duration<double>(t_compute_end - t_compute_start).count();
+    double writeback_s = std::chrono::duration<double>(t_writeback_end - t_compute_end).count();
+
+    // Accumulate to global timing
+    g_run_mps_all_gates_timing.call_count.fetch_add(1);
+    g_run_mps_all_gates_timing.total_gates.fetch_add(
+        local_single_gates + local_adj_gates + local_long_range_gates);
+    g_run_mps_all_gates_timing.single_gates.fetch_add(local_single_gates);
+    g_run_mps_all_gates_timing.adj_gates.fetch_add(local_adj_gates);
+    g_run_mps_all_gates_timing.long_range_gates.fetch_add(local_long_range_gates);
+    g_run_mps_all_gates_timing.batch_count.fetch_add(local_batch_count);
+    g_run_mps_all_gates_timing.sequential_count.fetch_add(local_sequential_count);
+    g_run_mps_all_gates_timing.t_extract_us.fetch_add(static_cast<long long>(extract_s * 1e6));
+    g_run_mps_all_gates_timing.t_compute_us.fetch_add(static_cast<long long>(compute_s * 1e6));
+    g_run_mps_all_gates_timing.t_writeback_us.fetch_add(static_cast<long long>(writeback_s * 1e6));
+    g_run_mps_all_gates_timing.t_single_us.fetch_add(static_cast<long long>(local_t_single * 1e6));
+    g_run_mps_all_gates_timing.t_adj_us.fetch_add(static_cast<long long>(local_t_adj * 1e6));
+    g_run_mps_all_gates_timing.t_long_range_us.fetch_add(static_cast<long long>(local_t_long_range * 1e6));
+    g_run_mps_all_gates_timing.t_batch_decision_us.fetch_add(static_cast<long long>(local_t_batch_decision * 1e6));
+    {
+        long long cur_max = g_run_mps_all_gates_timing.max_tensor_size.load();
+        while (static_cast<long long>(local_max_tensor_size) > cur_max &&
+               !g_run_mps_all_gates_timing.max_tensor_size.compare_exchange_weak(
+                   cur_max, static_cast<long long>(local_max_tensor_size))) {}
+    }
+
+    // Store last-call snapshot
+    g_run_mps_all_gates_timing.last_t_extract = extract_s;
+    g_run_mps_all_gates_timing.last_t_compute = compute_s;
+    g_run_mps_all_gates_timing.last_t_writeback = writeback_s;
+    g_run_mps_all_gates_timing.last_t_single = local_t_single;
+    g_run_mps_all_gates_timing.last_t_adj = local_t_adj;
+    g_run_mps_all_gates_timing.last_t_long_range = local_t_long_range;
+    g_run_mps_all_gates_timing.last_t_batch_decision = local_t_batch_decision;
+    g_run_mps_all_gates_timing.last_total_gates =
+        local_single_gates + local_adj_gates + local_long_range_gates;
+    g_run_mps_all_gates_timing.last_max_tensor_size = static_cast<long long>(local_max_tensor_size);
+
     return result;
+}
+
+// ----------------------------------------------------------------
+// Canonicalization sweep wrappers (exposed to Python)
+// ----------------------------------------------------------------
+
+static void extract_chain_from_py(py::list tensor_chain, std::vector<MPSTensor>& chain) {
+    const std::size_t n_sites = py::len(tensor_chain);
+    chain.resize(n_sites);
+    for (std::size_t s = 0; s < n_sites; ++s) {
+        auto info = tensor_chain[s].cast<py::array>().request();
+        auto* ptr = static_cast<std::complex<double>*>(info.ptr);
+        chain[s].shape.assign(info.shape.begin(), info.shape.end());
+        std::size_t total = 1;
+        for (auto d : info.shape) total *= d;
+        chain[s].data.assign(ptr, ptr + total);
+    }
+}
+
+static py::list write_chain_to_py(const std::vector<MPSTensor>& chain) {
+    py::list result;
+    for (const auto& t : chain) {
+        py::array_t<std::complex<double>> arr(t.shape);
+        std::copy(t.data.begin(), t.data.end(), arr.mutable_data());
+        result.append(std::move(arr));
+    }
+    return result;
+}
+
+struct PersistentGateInfo {
+    int i = 0;
+    int j = -1;
+    int type = 0;  // 0=single, 1=adjacent, 2=long_range, 3=swap
+};
+
+static std::vector<std::vector<std::complex<double>>> extract_gate_matrices_py(
+    py::list gate_matrices
+) {
+    const std::size_t n_gates = py::len(gate_matrices);
+    std::vector<std::vector<std::complex<double>>> gates(n_gates);
+    for (std::size_t g = 0; g < n_gates; ++g) {
+        auto info = gate_matrices[g].cast<py::array>().request();
+        auto* ptr = static_cast<std::complex<double>*>(info.ptr);
+        std::size_t total = 1;
+        for (std::size_t d = 0; d < static_cast<std::size_t>(info.ndim); ++d) {
+            total *= static_cast<std::size_t>(info.shape[d]);
+        }
+        gates[g].assign(ptr, ptr + total);
+    }
+    return gates;
+}
+
+static std::vector<PersistentGateInfo> extract_gate_infos_py(
+    py::list gate_sites,
+    py::list gate_types
+) {
+    const std::size_t n_gates = py::len(gate_sites);
+    std::vector<PersistentGateInfo> infos(n_gates);
+    for (std::size_t g = 0; g < n_gates; ++g) {
+        auto t = gate_sites[g].cast<py::tuple>();
+        infos[g].i = py::cast<int>(t[0]);
+        infos[g].j = py::cast<int>(t[1]);
+        infos[g].type = gate_types[g].cast<int>();
+    }
+    return infos;
+}
+
+static py::array_t<std::complex<double>> tensor_to_py_array(const MPSTensor& tensor) {
+    py::array_t<std::complex<double>> arr(tensor.shape);
+    std::copy(tensor.data.begin(), tensor.data.end(), arr.mutable_data());
+    return arr;
+}
+
+static MPSTensor tensor_from_py_array(py::array array) {
+    auto info = array.request();
+    auto* ptr = static_cast<std::complex<double>*>(info.ptr);
+    MPSTensor tensor;
+    tensor.shape.assign(info.shape.begin(), info.shape.end());
+    std::size_t total = 1;
+    for (auto d : info.shape) {
+        total *= static_cast<std::size_t>(d);
+    }
+    tensor.data.assign(ptr, ptr + total);
+    return tensor;
+}
+
+static std::vector<std::complex<double>> complex_vector_from_py_array(py::array array) {
+    auto info = array.request();
+    auto* ptr = static_cast<std::complex<double>*>(info.ptr);
+    std::size_t total = 1;
+    for (auto d : info.shape) {
+        total *= static_cast<std::size_t>(d);
+    }
+    return std::vector<std::complex<double>>(ptr, ptr + total);
+}
+
+static void apply_single_gate_core(
+    MPSTensor& T,
+    const std::vector<std::complex<double>>& G,
+    int site
+) {
+    const std::size_t ndim = T.shape.size();
+    std::size_t left_dim = 1;
+    std::size_t phys_dim = 1;
+    std::size_t right_dim = 1;
+    if (ndim == 3) {
+        left_dim = static_cast<std::size_t>(T.shape[0]);
+        phys_dim = static_cast<std::size_t>(T.shape[1]);
+        right_dim = static_cast<std::size_t>(T.shape[2]);
+    } else if (ndim == 2) {
+        if (site == 0) {
+            phys_dim = static_cast<std::size_t>(T.shape[0]);
+            right_dim = static_cast<std::size_t>(T.shape[1]);
+        } else {
+            left_dim = static_cast<std::size_t>(T.shape[0]);
+            phys_dim = static_cast<std::size_t>(T.shape[1]);
+        }
+    } else if (ndim == 1) {
+        phys_dim = static_cast<std::size_t>(T.shape[0]);
+    } else {
+        throw std::runtime_error("Unsupported tensor rank in PersistentMPSExecutor.");
+    }
+
+    if (phys_dim == 2 && G.size() == 4) {
+        for (std::size_t l = 0; l < left_dim; ++l) {
+            for (std::size_t r = 0; r < right_dim; ++r) {
+                const auto t0 = T.data[l * phys_dim * right_dim + r];
+                const auto t1 = T.data[l * phys_dim * right_dim + right_dim + r];
+                T.data[l * phys_dim * right_dim + r] = G[0] * t0 + G[1] * t1;
+                T.data[l * phys_dim * right_dim + right_dim + r] =
+                    G[2] * t0 + G[3] * t1;
+            }
+        }
+        return;
+    }
+
+    std::vector<std::complex<double>> new_data(left_dim * phys_dim * right_dim);
+    const std::complex<double> alpha = 1.0;
+    const std::complex<double> beta = 0.0;
+    for (std::size_t l = 0; l < left_dim; ++l) {
+        scipy_cblas_zgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_NO_TRANS,
+            static_cast<int>(phys_dim),
+            static_cast<int>(right_dim),
+            static_cast<int>(phys_dim),
+            &alpha,
+            const_cast<std::complex<double>*>(G.data()),
+            static_cast<int>(phys_dim),
+            T.data.data() + l * phys_dim * right_dim,
+            static_cast<int>(right_dim),
+            &beta,
+            new_data.data() + l * phys_dim * right_dim,
+            static_cast<int>(right_dim)
+        );
+    }
+    T.data = std::move(new_data);
+}
+
+static std::vector<int> route_qubits_from_gate(py::handle gate_obj) {
+    auto gate = py::cast<py::tuple>(gate_obj);
+    auto qubits = py::cast<py::tuple>(gate[2]);
+    std::vector<int> out;
+    out.reserve(py::len(qubits));
+    for (py::handle q : qubits) {
+        out.push_back(py::cast<int>(q));
+    }
+    return out;
+}
+
+static py::list int_vector_to_py_list(const std::vector<int>& values) {
+    py::list out;
+    for (int v : values) {
+        out.append(v);
+    }
+    return out;
+}
+
+class PersistentRoutingState {
+  public:
+    PersistentRoutingState() = default;
+
+    explicit PersistentRoutingState(int n_sites) {
+        reset(n_sites);
+    }
+
+    void reset(int n_sites) {
+        if (n_sites < 0) {
+            throw std::runtime_error("PersistentRoutingState n_sites must be non-negative.");
+        }
+        n_sites_ = n_sites;
+        physical_to_logical_.resize(static_cast<std::size_t>(n_sites_));
+        logical_to_physical_.resize(static_cast<std::size_t>(n_sites_));
+        std::iota(physical_to_logical_.begin(), physical_to_logical_.end(), 0);
+        std::iota(logical_to_physical_.begin(), logical_to_physical_.end(), 0);
+        has_layout_ = false;
+    }
+
+    void set_layout(py::list physical_to_logical) {
+        const int n = static_cast<int>(py::len(physical_to_logical));
+        if (n_sites_ == 0) {
+            reset(n);
+        } else if (n != n_sites_) {
+            throw std::runtime_error("PersistentRoutingState layout length mismatch.");
+        }
+
+        physical_to_logical_.assign(static_cast<std::size_t>(n_sites_), 0);
+        logical_to_physical_.assign(static_cast<std::size_t>(n_sites_), 0);
+        std::vector<int> seen(static_cast<std::size_t>(n_sites_), 0);
+        has_layout_ = false;
+        for (int physical = 0; physical < n_sites_; ++physical) {
+            const int logical = py::cast<int>(physical_to_logical[physical]);
+            if (logical < 0 || logical >= n_sites_) {
+                throw std::runtime_error("PersistentRoutingState invalid logical qubit.");
+            }
+            if (seen[static_cast<std::size_t>(logical)]++) {
+                throw std::runtime_error("PersistentRoutingState layout is not a permutation.");
+            }
+            physical_to_logical_[static_cast<std::size_t>(physical)] = logical;
+            logical_to_physical_[static_cast<std::size_t>(logical)] = physical;
+            if (logical != physical) {
+                has_layout_ = true;
+            }
+        }
+    }
+
+    py::list physical_to_logical() const {
+        return int_vector_to_py_list(physical_to_logical_);
+    }
+
+    py::list logical_to_physical() const {
+        return int_vector_to_py_list(logical_to_physical_);
+    }
+
+    bool has_layout() const {
+        return has_layout_;
+    }
+
+    long long estimate_static_swaps(py::list gates) const {
+        long long swaps = 0;
+        for (py::handle gate_obj : gates) {
+            const std::vector<int> qubits = route_qubits_from_gate(gate_obj);
+            if (qubits.size() != 2) {
+                continue;
+            }
+            const int span = std::abs(qubits[0] - qubits[1]);
+            if (span > 1) {
+                swaps += static_cast<long long>(2 * (span - 1));
+            }
+        }
+        return swaps;
+    }
+
+    long long estimate_dynamic_swaps(py::list gates) const {
+        require_sites();
+        std::vector<int> label_positions(static_cast<std::size_t>(n_sites_));
+        std::iota(label_positions.begin(), label_positions.end(), 0);
+        long long swaps = 0;
+
+        for (py::handle gate_obj : gates) {
+            const std::vector<int> qubits = route_qubits_from_gate(gate_obj);
+            if (qubits.size() != 2) {
+                continue;
+            }
+            const int left_label = qubits[0];
+            const int right_label = qubits[1];
+            check_label(left_label);
+            check_label(right_label);
+            while (std::abs(label_positions[static_cast<std::size_t>(left_label)] -
+                            label_positions[static_cast<std::size_t>(right_label)]) > 1) {
+                const int left_pos = label_positions[static_cast<std::size_t>(left_label)];
+                const int right_pos = label_positions[static_cast<std::size_t>(right_label)];
+                const int swap_site = left_pos < right_pos ? left_pos : left_pos - 1;
+                int other_label = -1;
+                const int other_pos = left_pos < right_pos ? swap_site + 1 : swap_site;
+                for (int label = 0; label < n_sites_; ++label) {
+                    if (label_positions[static_cast<std::size_t>(label)] == other_pos) {
+                        other_label = label;
+                        break;
+                    }
+                }
+                if (other_label < 0) {
+                    throw std::runtime_error("PersistentRoutingState invalid dynamic state.");
+                }
+                label_positions[static_cast<std::size_t>(left_label)] =
+                    left_pos < right_pos ? swap_site + 1 : swap_site;
+                label_positions[static_cast<std::size_t>(other_label)] =
+                    left_pos < right_pos ? swap_site : swap_site + 1;
+                ++swaps;
+            }
+        }
+        return swaps;
+    }
+
+    py::dict compile_dynamic(py::list gates, py::list rank_by_site_py, int lookahead) {
+        require_sites();
+        if (static_cast<int>(py::len(rank_by_site_py)) != n_sites_) {
+            throw std::runtime_error("PersistentRoutingState rank_by_site length mismatch.");
+        }
+
+        auto t0 = std::chrono::high_resolution_clock::now();
+        std::vector<int> rank_by_site(static_cast<std::size_t>(n_sites_), 0);
+        for (int site = 0; site < n_sites_; ++site) {
+            rank_by_site[static_cast<std::size_t>(site)] = py::cast<int>(rank_by_site_py[site]);
+        }
+
+        std::vector<std::vector<int>> gate_qubits;
+        gate_qubits.reserve(py::len(gates));
+        std::vector<std::pair<int, int>> future_twoq;
+        for (py::handle gate_obj : gates) {
+            gate_qubits.push_back(route_qubits_from_gate(gate_obj));
+            const auto& qubits = gate_qubits.back();
+            if (qubits.size() == 2) {
+                check_label(qubits[0]);
+                check_label(qubits[1]);
+                future_twoq.emplace_back(qubits[0], qubits[1]);
+            } else if (qubits.size() == 1) {
+                check_label(qubits[0]);
+            }
+        }
+
+        std::vector<int> base_physical_to_logical = physical_to_logical_;
+        std::vector<int> label_at_site(static_cast<std::size_t>(n_sites_));
+        std::vector<int> label_positions(static_cast<std::size_t>(n_sites_));
+        std::iota(label_at_site.begin(), label_at_site.end(), 0);
+        std::iota(label_positions.begin(), label_positions.end(), 0);
+
+        py::list ops;
+        long long routing_swaps = 0;
+        long long lookahead_decisions = 0;
+        long long lookahead_right_moves = 0;
+        int twoq_index = 0;
+        lookahead = std::max(1, lookahead);
+
+        auto append_swap = [&](int site) {
+            ops.append(py::make_tuple(-1, site, site + 1, 0, 1));
+            ++routing_swaps;
+            const int left_label = label_at_site[static_cast<std::size_t>(site)];
+            const int right_label = label_at_site[static_cast<std::size_t>(site + 1)];
+            std::swap(
+                label_at_site[static_cast<std::size_t>(site)],
+                label_at_site[static_cast<std::size_t>(site + 1)]);
+            label_positions[static_cast<std::size_t>(left_label)] = site + 1;
+            label_positions[static_cast<std::size_t>(right_label)] = site;
+        };
+
+        auto score_after_swap = [&](int swap_site, int current_twoq_index) {
+            const int left_label = label_at_site[static_cast<std::size_t>(swap_site)];
+            const int right_label = label_at_site[static_cast<std::size_t>(swap_site + 1)];
+            std::vector<int> trial = label_positions;
+            trial[static_cast<std::size_t>(left_label)] = swap_site + 1;
+            trial[static_cast<std::size_t>(right_label)] = swap_site;
+            double score = 0.0;
+            const int stop = std::min(
+                static_cast<int>(future_twoq.size()),
+                current_twoq_index + lookahead);
+            double weight = 1.0;
+            for (int future_idx = current_twoq_index; future_idx < stop; ++future_idx) {
+                const auto [a, b] = future_twoq[static_cast<std::size_t>(future_idx)];
+                const int pa = trial[static_cast<std::size_t>(a)];
+                const int pb = trial[static_cast<std::size_t>(b)];
+                const int span = std::abs(pa - pb);
+                if (span > 1) {
+                    score += weight * static_cast<double>(span - 1);
+                }
+                score += weight * 2.0 *
+                    static_cast<double>(std::abs(
+                        rank_by_site[static_cast<std::size_t>(pa)] -
+                        rank_by_site[static_cast<std::size_t>(pb)]));
+                weight *= 0.75;
+            }
+            return score;
+        };
+
+        auto choose_dynamic_swap = [&](int left_label, int right_label) {
+            const int left_pos = label_positions[static_cast<std::size_t>(left_label)];
+            const int right_pos = label_positions[static_cast<std::size_t>(right_label)];
+            const int left_move_site = left_pos < right_pos ? left_pos : left_pos - 1;
+            const int right_move_site = left_pos < right_pos ? right_pos - 1 : right_pos;
+
+            if (lookahead <= 1 || left_move_site == right_move_site) {
+                return std::make_pair(left_move_site, false);
+            }
+
+            const double left_score = score_after_swap(left_move_site, twoq_index);
+            const double right_score = score_after_swap(right_move_site, twoq_index);
+            ++lookahead_decisions;
+            if (right_score + 1e-12 < left_score) {
+                ++lookahead_right_moves;
+                return std::make_pair(right_move_site, true);
+            }
+            return std::make_pair(left_move_site, false);
+        };
+
+        for (std::size_t gate_idx = 0; gate_idx < gate_qubits.size(); ++gate_idx) {
+            const auto& qubits = gate_qubits[gate_idx];
+            if (qubits.size() == 1) {
+                const int q = qubits[0];
+                ops.append(py::make_tuple(
+                    static_cast<int>(gate_idx),
+                    label_positions[static_cast<std::size_t>(q)],
+                    -1,
+                    0,
+                    0));
+                continue;
+            }
+            if (qubits.size() != 2) {
+                continue;
+            }
+
+            const int left_label = qubits[0];
+            const int right_label = qubits[1];
+            while (std::abs(label_positions[static_cast<std::size_t>(left_label)] -
+                            label_positions[static_cast<std::size_t>(right_label)]) > 1) {
+                const auto [swap_site, moved_right] =
+                    choose_dynamic_swap(left_label, right_label);
+                (void)moved_right;
+                append_swap(swap_site);
+            }
+
+            const int pa = label_positions[static_cast<std::size_t>(left_label)];
+            const int pb = label_positions[static_cast<std::size_t>(right_label)];
+            if (pa <= pb) {
+                ops.append(py::make_tuple(static_cast<int>(gate_idx), pa, pb, 0, 0));
+            } else {
+                ops.append(py::make_tuple(static_cast<int>(gate_idx), pb, pa, 1, 0));
+            }
+            ++twoq_index;
+        }
+
+        physical_to_logical_.assign(static_cast<std::size_t>(n_sites_), 0);
+        logical_to_physical_.assign(static_cast<std::size_t>(n_sites_), 0);
+        has_layout_ = false;
+        for (int physical = 0; physical < n_sites_; ++physical) {
+            const int start_label = label_at_site[static_cast<std::size_t>(physical)];
+            const int logical = base_physical_to_logical[static_cast<std::size_t>(start_label)];
+            physical_to_logical_[static_cast<std::size_t>(physical)] = logical;
+            logical_to_physical_[static_cast<std::size_t>(logical)] = physical;
+            if (logical != physical) {
+                has_layout_ = true;
+            }
+        }
+
+        ++programs_;
+        emitted_ops_ += static_cast<long long>(py::len(ops));
+        swaps_ += routing_swaps;
+        lookahead_decisions_ += lookahead_decisions;
+        lookahead_right_moves_ += lookahead_right_moves;
+        t_compile_s_ += std::chrono::duration<double>(
+            std::chrono::high_resolution_clock::now() - t0).count();
+
+        py::dict out;
+        out["ops"] = ops;
+        out["physical_to_logical"] = physical_to_logical();
+        out["logical_to_physical"] = logical_to_physical();
+        out["has_layout"] = has_layout_;
+        out["routing_swaps"] = routing_swaps;
+        out["emitted_ops"] = static_cast<long long>(py::len(ops));
+        out["lookahead_decisions"] = lookahead_decisions;
+        out["lookahead_right_moves"] = lookahead_right_moves;
+        return out;
+    }
+
+    py::dict stats() const {
+        py::dict d;
+        d["programs"] = programs_;
+        d["emitted_ops"] = emitted_ops_;
+        d["swaps"] = swaps_;
+        d["lookahead_decisions"] = lookahead_decisions_;
+        d["lookahead_right_moves"] = lookahead_right_moves_;
+        d["time_compile_s"] = t_compile_s_;
+        d["n_sites"] = n_sites_;
+        d["has_layout"] = has_layout_;
+        return d;
+    }
+
+  private:
+    void require_sites() const {
+        if (n_sites_ <= 0) {
+            throw std::runtime_error("PersistentRoutingState has no sites.");
+        }
+    }
+
+    void check_label(int label) const {
+        if (label < 0 || label >= n_sites_) {
+            throw std::runtime_error("PersistentRoutingState label out of range.");
+        }
+    }
+
+    int n_sites_ = 0;
+    std::vector<int> physical_to_logical_;
+    std::vector<int> logical_to_physical_;
+    bool has_layout_ = false;
+    long long programs_ = 0;
+    long long emitted_ops_ = 0;
+    long long swaps_ = 0;
+    long long lookahead_decisions_ = 0;
+    long long lookahead_right_moves_ = 0;
+    double t_compile_s_ = 0.0;
+};
+
+class PersistentMPSExecutor {
+  public:
+    PersistentMPSExecutor() = default;
+
+    explicit PersistentMPSExecutor(py::list tensor_chain) {
+        load(tensor_chain);
+    }
+
+    void load(py::list tensor_chain) {
+        extract_chain_from_py(tensor_chain, chain_);
+        program_gates_.clear();
+        program_infos_.clear();
+        stats_ = py::dict();
+        applied_gates_ = 0;
+        program_runs_ = 0;
+        batch_runs_ = 0;
+        boundary_left_calls_ = 0;
+        boundary_right_calls_ = 0;
+        t_program_s_ = 0.0;
+        t_gate_s_ = 0.0;
+        t_boundary_right_s_ = 0.0;
+        t_extract_program_s_ = 0.0;
+    }
+
+    std::size_t num_sites() const {
+        return chain_.size();
+    }
+
+    void load_program(py::list gate_matrices, py::list gate_sites, py::list gate_types) {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        if (py::len(gate_matrices) != py::len(gate_sites) ||
+            py::len(gate_matrices) != py::len(gate_types)) {
+            throw std::runtime_error("Gate matrices/sites/types length mismatch.");
+        }
+        program_gates_ = extract_gate_matrices_py(gate_matrices);
+        program_infos_ = extract_gate_infos_py(gate_sites, gate_types);
+        t_extract_program_s_ +=
+            std::chrono::duration<double>(
+                std::chrono::high_resolution_clock::now() - t0).count();
+    }
+
+    void apply_gates(
+        py::list gate_matrices,
+        py::list gate_sites,
+        py::list gate_types,
+        int absorb,
+        double cutoff,
+        int cutoff_mode,
+        int max_bond,
+        int renorm
+    ) {
+        load_program(gate_matrices, gate_sites, gate_types);
+        run_program(absorb, cutoff, cutoff_mode, max_bond, renorm);
+    }
+
+    void run_program(
+        int absorb,
+        double cutoff,
+        int cutoff_mode,
+        int max_bond,
+        int renorm
+    ) {
+        if (program_gates_.size() != program_infos_.size()) {
+            throw std::runtime_error("No valid persistent gate program loaded.");
+        }
+        if (chain_.empty() && !program_gates_.empty()) {
+            throw std::runtime_error("PersistentMPSExecutor has no tensor chain.");
+        }
+
+        auto t0 = std::chrono::high_resolution_clock::now();
+        long long single_count = 0;
+        long long adj_count = 0;
+        long long swap_count = 0;
+        long long long_count = 0;
+        std::size_t local_max_tensor_size = 0;
+
+        {
+            py::gil_scoped_release release;
+            ensure_mkl_loaded();
+            std::size_t g = 0;
+
+            auto validate_two_site = [&](const PersistentGateInfo& gi, const char* what) {
+                if (gi.i < 0 || gi.j < 0 ||
+                    static_cast<std::size_t>(gi.i) >= chain_.size() ||
+                    static_cast<std::size_t>(gi.j) >= chain_.size()) {
+                    throw std::runtime_error(std::string(what) + " gate site is out of range.");
+                }
+            };
+
+            auto apply_one = [&](std::size_t idx) {
+                const auto& gi = program_infos_[idx];
+                const auto& G = program_gates_[idx];
+                if (gi.type == 0) {
+                    if (gi.i < 0 || static_cast<std::size_t>(gi.i) >= chain_.size()) {
+                        throw std::runtime_error("Single-qubit gate site is out of range.");
+                    }
+                    apply_single_gate_core(chain_[static_cast<std::size_t>(gi.i)], G, gi.i);
+                } else if (gi.type == 1) {
+                    validate_two_site(gi, "Adjacent");
+                    adjacent_gate_split_core(
+                        chain_[static_cast<std::size_t>(gi.i)],
+                        chain_[static_cast<std::size_t>(gi.j)],
+                        G.data(),
+                        absorb,
+                        cutoff,
+                        cutoff_mode,
+                        max_bond,
+                        renorm,
+                        nullptr
+                    );
+                } else if (gi.type == 3) {
+                    validate_two_site(gi, "SWAP");
+                    adjacent_swap_mps_core(
+                        chain_[static_cast<std::size_t>(gi.i)],
+                        chain_[static_cast<std::size_t>(gi.j)],
+                        absorb,
+                        cutoff,
+                        cutoff_mode,
+                        max_bond,
+                        renorm
+                    );
+                } else {
+                    validate_two_site(gi, "Long-range");
+                    apply_long_range_gate_on_chain(
+                        chain_,
+                        static_cast<int>(chain_.size()),
+                        G,
+                        gi.i,
+                        gi.j,
+                        absorb,
+                        cutoff,
+                        cutoff_mode,
+                        max_bond,
+                        renorm
+                    );
+                }
+            };
+
+            while (g < program_infos_.size()) {
+                const auto& gi = program_infos_[g];
+                if (gi.type != 1 || g + 1 >= program_infos_.size() ||
+                    program_infos_[g + 1].type != 1) {
+                    auto tg0 = std::chrono::high_resolution_clock::now();
+                    apply_one(g);
+                    if (gi.type == 0) {
+                        ++single_count;
+                    } else if (gi.type == 1) {
+                        ++adj_count;
+                    } else if (gi.type == 3) {
+                        ++swap_count;
+                    } else {
+                        ++long_count;
+                    }
+                    t_gate_s_ += std::chrono::duration<double>(
+                        std::chrono::high_resolution_clock::now() - tg0).count();
+                    ++g;
+                    continue;
+                }
+
+                const std::size_t batch_start = g;
+                std::size_t batch_end = g;
+                while (batch_end < program_infos_.size() &&
+                       program_infos_[batch_end].type == 1) {
+                    validate_two_site(program_infos_[batch_end], "Adjacent");
+                    ++batch_end;
+                }
+                const std::size_t batch_size = batch_end - batch_start;
+
+                bool all_independent = true;
+                if (batch_size > 1) {
+                    for (std::size_t a = batch_start; a < batch_end && all_independent; ++a) {
+                        for (std::size_t b = a + 1; b < batch_end && all_independent; ++b) {
+                            const auto& ga = program_infos_[a];
+                            const auto& gb = program_infos_[b];
+                            if (ga.i == gb.i || ga.i == gb.j || ga.j == gb.i || ga.j == gb.j) {
+                                all_independent = false;
+                            }
+                        }
+                    }
+                }
+
+                local_max_tensor_size = 0;
+                for (const auto& tensor : chain_) {
+                    local_max_tensor_size = std::max(local_max_tensor_size, tensor.data.size());
+                }
+
+                static const bool force_sequential = []() {
+                    const char* v = std::getenv("QUIMB_USE_TENSOR_CXX_RUN_MPS_ALL_SEQ");
+                    return v && v[0] == '1';
+                }();
+                static const bool force_parallel = []() {
+                    const char* v = std::getenv("QUIMB_USE_TENSOR_CXX_RUN_MPS_ALL_PAR");
+                    return v && v[0] == '1';
+                }();
+                const bool can_use_mkl_here = g_mkl.loaded && g_mkl.enabled;
+                bool use_sequential;
+                if (force_sequential) {
+                    use_sequential = true;
+                } else if (force_parallel) {
+                    use_sequential = false;
+                } else if (local_max_tensor_size > 500000) {
+                    use_sequential = !can_use_mkl_here;
+                } else if (local_max_tensor_size < 100000) {
+                    use_sequential = true;
+                } else {
+                    use_sequential = false;
+                }
+
+                auto t_batch0 = std::chrono::high_resolution_clock::now();
+                if (!use_sequential && all_independent && batch_size > 1) {
+                    std::vector<std::size_t> order(batch_size);
+                    std::iota(order.begin(), order.end(), 0);
+                    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                        const auto& ga = program_infos_[batch_start + a];
+                        const auto& gb = program_infos_[batch_start + b];
+                        const std::size_t cost_a =
+                            chain_[static_cast<std::size_t>(ga.i)].data.size() *
+                            chain_[static_cast<std::size_t>(ga.j)].data.size();
+                        const std::size_t cost_b =
+                            chain_[static_cast<std::size_t>(gb.i)].data.size() *
+                            chain_[static_cast<std::size_t>(gb.j)].data.size();
+                        return cost_a > cost_b;
+                    });
+
+                    const bool use_mkl_for_this_batch =
+                        can_use_mkl_here && local_max_tensor_size > 500000;
+                    if (use_mkl_for_this_batch) {
+                        const int mkl_t = std::min(g_mkl.num_threads, omp_get_num_procs());
+                        std::vector<std::size_t> large_idx;
+                        std::vector<std::size_t> small_idx;
+                        for (std::size_t idx = 0; idx < batch_size; ++idx) {
+                            const std::size_t off = batch_start + order[idx];
+                            const auto& bgi = program_infos_[off];
+                            const std::size_t tsz =
+                                chain_[static_cast<std::size_t>(bgi.i)].data.size() *
+                                chain_[static_cast<std::size_t>(bgi.j)].data.size();
+                            if (tsz > 500000) {
+                                large_idx.push_back(idx);
+                            } else {
+                                small_idx.push_back(idx);
+                            }
+                        }
+                        if (!large_idx.empty()) {
+                            g_mkl.set_num_threads(mkl_t);
+                            for (std::size_t li : large_idx) {
+                                const std::size_t off = batch_start + order[li];
+                                const auto& bgi = program_infos_[off];
+                                adjacent_gate_split_core(
+                                    chain_[static_cast<std::size_t>(bgi.i)],
+                                    chain_[static_cast<std::size_t>(bgi.j)],
+                                    program_gates_[off].data(),
+                                    absorb,
+                                    cutoff,
+                                    cutoff_mode,
+                                    max_bond,
+                                    renorm,
+                                    nullptr,
+                                    true
+                                );
+                            }
+                        }
+                        if (!small_idx.empty()) {
+                            #if USE_BLIS_MT
+                            int saved_bt = bli_thread_get_num_threads();
+                            bli_thread_set_num_threads(1);
+                            #endif
+                            #pragma omp parallel for schedule(dynamic, 1)
+                            for (std::size_t si = 0; si < small_idx.size(); ++si) {
+                                const std::size_t off = batch_start + order[small_idx[si]];
+                                const auto& bgi = program_infos_[off];
+                                adjacent_gate_split_core(
+                                    chain_[static_cast<std::size_t>(bgi.i)],
+                                    chain_[static_cast<std::size_t>(bgi.j)],
+                                    program_gates_[off].data(),
+                                    absorb,
+                                    cutoff,
+                                    cutoff_mode,
+                                    max_bond,
+                                    renorm,
+                                    nullptr,
+                                    false
+                                );
+                            }
+                            #if USE_BLIS_MT
+                            bli_thread_set_num_threads(saved_bt);
+                            #endif
+                        }
+                    } else {
+                        int saved_blas_threads = 1;
+                        #if USE_MKL_THREADS
+                        saved_blas_threads = MKL_Get_Max_Threads();
+                        MKL_Set_Num_Threads(1);
+                        #endif
+                        #if USE_BLIS_MT
+                        saved_blas_threads = bli_thread_get_num_threads();
+                        bli_thread_set_num_threads(1);
+                        #endif
+                        #pragma omp parallel for schedule(dynamic, 1)
+                        for (std::size_t idx = 0; idx < batch_size; ++idx) {
+                            const std::size_t off = batch_start + order[idx];
+                            const auto& bgi = program_infos_[off];
+                            adjacent_gate_split_core(
+                                chain_[static_cast<std::size_t>(bgi.i)],
+                                chain_[static_cast<std::size_t>(bgi.j)],
+                                program_gates_[off].data(),
+                                absorb,
+                                cutoff,
+                                cutoff_mode,
+                                max_bond,
+                                renorm,
+                                nullptr
+                            );
+                        }
+                        #if USE_MKL_THREADS
+                        MKL_Set_Num_Threads(saved_blas_threads);
+                        #endif
+                        #if USE_BLIS_MT
+                        bli_thread_set_num_threads(saved_blas_threads);
+                        #endif
+                    }
+                } else {
+                    for (std::size_t off = batch_start; off < batch_end; ++off) {
+                        const auto& bgi = program_infos_[off];
+                        adjacent_gate_split_core(
+                            chain_[static_cast<std::size_t>(bgi.i)],
+                            chain_[static_cast<std::size_t>(bgi.j)],
+                            program_gates_[off].data(),
+                            absorb,
+                            cutoff,
+                            cutoff_mode,
+                            max_bond,
+                            renorm,
+                            nullptr
+                        );
+                    }
+                }
+                t_gate_s_ += std::chrono::duration<double>(
+                    std::chrono::high_resolution_clock::now() - t_batch0).count();
+                adj_count += static_cast<long long>(batch_size);
+                ++batch_runs_;
+                g = batch_end;
+            }
+
+            for (const auto& tensor : chain_) {
+                local_max_tensor_size = std::max(local_max_tensor_size, tensor.data.size());
+            }
+        }
+
+        const double elapsed =
+            std::chrono::duration<double>(
+                std::chrono::high_resolution_clock::now() - t0).count();
+        t_program_s_ += elapsed;
+        ++program_runs_;
+        const long long total = single_count + adj_count + swap_count + long_count;
+        applied_gates_ += total;
+        single_gates_ += single_count;
+        adj_gates_ += adj_count;
+        swap_gates_ += swap_count;
+        long_range_gates_ += long_count;
+        max_tensor_size_ = std::max(max_tensor_size_, local_max_tensor_size);
+        last_program_gates_ = total;
+        last_program_s_ = elapsed;
+    }
+
+    py::array_t<std::complex<double>> apply_boundary_right(
+        py::array left_tensor,
+        std::size_t local_site,
+        py::array gate_matrix,
+        int absorb,
+        double cutoff,
+        int cutoff_mode,
+        int max_bond,
+        int renorm
+    ) {
+        if (local_site >= chain_.size()) {
+            throw std::runtime_error(
+                "PersistentMPSExecutor boundary local site out of range.");
+        }
+
+        MPSTensor left = tensor_from_py_array(left_tensor);
+        std::vector<std::complex<double>> gate = complex_vector_from_py_array(gate_matrix);
+        auto t0 = std::chrono::high_resolution_clock::now();
+        {
+            py::gil_scoped_release release;
+            adjacent_gate_split_core(
+                left,
+                chain_[local_site],
+                gate.data(),
+                absorb,
+                cutoff,
+                cutoff_mode,
+                max_bond,
+                renorm,
+                nullptr
+            );
+        }
+
+        const double elapsed = std::chrono::duration<double>(
+            std::chrono::high_resolution_clock::now() - t0).count();
+        t_boundary_right_s_ += elapsed;
+        ++boundary_right_calls_;
+        max_tensor_size_ = std::max(max_tensor_size_, left.data.size());
+        max_tensor_size_ = std::max(max_tensor_size_, chain_[local_site].data.size());
+        return tensor_to_py_array(left);
+    }
+
+    void mpi_boundary_left_exchange(
+        int comm_f,
+        int right_rank,
+        std::size_t local_site,
+        int tag_base
+    );
+
+    void mpi_boundary_right_apply(
+        int comm_f,
+        int left_rank,
+        std::size_t local_site,
+        py::array gate_matrix,
+        int absorb,
+        double cutoff,
+        int cutoff_mode,
+        int max_bond,
+        int renorm,
+        int tag_base
+    );
+
+    py::array_t<std::complex<double>> get_tensor(std::size_t site) const {
+        if (site >= chain_.size()) {
+            throw std::runtime_error("PersistentMPSExecutor get_tensor site out of range.");
+        }
+        return tensor_to_py_array(chain_[site]);
+    }
+
+    void set_tensor(std::size_t site, py::array tensor) {
+        if (site >= chain_.size()) {
+            throw std::runtime_error("PersistentMPSExecutor set_tensor site out of range.");
+        }
+        chain_[site] = tensor_from_py_array(tensor);
+    }
+
+    py::list to_list() const {
+        return write_chain_to_py(chain_);
+    }
+
+    int max_bond_dim() const {
+        int max_bond = 1;
+        for (const auto& tensor : chain_) {
+            if (tensor.shape.size() == 3) {
+                max_bond = std::max(max_bond, static_cast<int>(tensor.shape[0]));
+                max_bond = std::max(max_bond, static_cast<int>(tensor.shape[2]));
+            } else if (tensor.shape.size() == 2) {
+                max_bond = std::max(max_bond, static_cast<int>(tensor.shape[0]));
+                max_bond = std::max(max_bond, static_cast<int>(tensor.shape[1]));
+            }
+        }
+        return max_bond;
+    }
+
+    py::dict stats() const {
+        py::dict d;
+        d["program_runs"] = program_runs_;
+        d["applied_gates"] = applied_gates_;
+        d["single_gates"] = single_gates_;
+        d["adj_gates"] = adj_gates_;
+        d["swap_gates"] = swap_gates_;
+        d["long_range_gates"] = long_range_gates_;
+        d["batch_runs"] = batch_runs_;
+        d["boundary_left_calls"] = boundary_left_calls_;
+        d["boundary_right_calls"] = boundary_right_calls_;
+        d["program_gates"] = static_cast<long long>(program_gates_.size());
+        d["last_program_gates"] = last_program_gates_;
+        d["time_program_s"] = t_program_s_;
+        d["time_gate_s"] = t_gate_s_;
+        d["time_boundary_right_s"] = t_boundary_right_s_;
+        d["time_extract_program_s"] = t_extract_program_s_;
+        d["last_program_s"] = last_program_s_;
+        d["max_tensor_size"] = static_cast<long long>(max_tensor_size_);
+        d["num_sites"] = static_cast<long long>(chain_.size());
+        return d;
+    }
+
+  private:
+    std::vector<MPSTensor> chain_;
+    std::vector<std::vector<std::complex<double>>> program_gates_;
+    std::vector<PersistentGateInfo> program_infos_;
+    py::dict stats_;
+    long long program_runs_ = 0;
+    long long applied_gates_ = 0;
+    long long single_gates_ = 0;
+    long long adj_gates_ = 0;
+    long long swap_gates_ = 0;
+    long long long_range_gates_ = 0;
+    long long batch_runs_ = 0;
+    long long boundary_left_calls_ = 0;
+    long long boundary_right_calls_ = 0;
+    long long last_program_gates_ = 0;
+    std::size_t max_tensor_size_ = 0;
+    double t_program_s_ = 0.0;
+    double t_gate_s_ = 0.0;
+    double t_boundary_right_s_ = 0.0;
+    double t_extract_program_s_ = 0.0;
+    double last_program_s_ = 0.0;
+};
+
+
+// ---- Merged MPIMPS MPI helpers (formerly benchmarks/_mpimps_mpi_cxx) ----
+constexpr int kMaxNdim = 8;
+
+struct TensorHeader {
+    long long ndim;
+    long long dims[kMaxNdim];
+};
+
+MPI_Comm comm_from_fortran(int comm_f) {
+    return MPI_Comm_f2c(static_cast<MPI_Fint>(comm_f));
+}
+
+void check_mpi(int rc, const char *where) {
+    if (rc == MPI_SUCCESS) {
+        return;
+    }
+
+    char err[MPI_MAX_ERROR_STRING];
+    int len = 0;
+    MPI_Error_string(rc, err, &len);
+
+    std::ostringstream oss;
+    oss << where << " failed";
+    if (len > 0) {
+        oss << ": " << std::string(err, static_cast<size_t>(len));
+    }
+    throw std::runtime_error(oss.str());
+}
+
+size_t checked_numel(const TensorHeader &header) {
+    if (header.ndim < 0 || header.ndim > kMaxNdim) {
+        throw std::runtime_error("Invalid tensor ndim received over MPI.");
+    }
+
+    size_t numel = 1;
+    for (long long i = 0; i < header.ndim; ++i) {
+        if (header.dims[i] < 0) {
+            throw std::runtime_error("Negative tensor dimension received over MPI.");
+        }
+        const size_t dim = static_cast<size_t>(header.dims[i]);
+        if (dim != 0 && numel > std::numeric_limits<size_t>::max() / dim) {
+            throw std::runtime_error("Tensor size overflow while receiving MPI payload.");
+        }
+        numel *= dim;
+    }
+    return numel;
+}
+
+void mpi_send_bytes(const void *data, size_t nbytes, int dest, int tag, MPI_Comm comm) {
+    const char *ptr = static_cast<const char *>(data);
+    while (nbytes > 0) {
+        const int chunk = static_cast<int>(
+            std::min(nbytes, static_cast<size_t>(std::numeric_limits<int>::max())));
+        check_mpi(MPI_Send(ptr, chunk, MPI_BYTE, dest, tag, comm), "MPI_Send");
+        ptr += chunk;
+        nbytes -= static_cast<size_t>(chunk);
+    }
+}
+
+void mpi_recv_bytes(void *data, size_t nbytes, int source, int tag, MPI_Comm comm) {
+    char *ptr = static_cast<char *>(data);
+    MPI_Status status;
+    while (nbytes > 0) {
+        const int chunk = static_cast<int>(
+            std::min(nbytes, static_cast<size_t>(std::numeric_limits<int>::max())));
+        check_mpi(MPI_Recv(ptr, chunk, MPI_BYTE, source, tag, comm, &status), "MPI_Recv");
+        ptr += chunk;
+        nbytes -= static_cast<size_t>(chunk);
+    }
+}
+
+TensorHeader header_from_array(const py::buffer_info &buf) {
+    if (buf.ndim < 0 || buf.ndim > kMaxNdim) {
+        throw std::runtime_error("Tensor rank is outside supported range.");
+    }
+    if (buf.itemsize != static_cast<py::ssize_t>(sizeof(cdouble))) {
+        throw std::runtime_error("MPIMPS C++ MPI path expects complex128 tensors.");
+    }
+
+    TensorHeader header{};
+    header.ndim = static_cast<long long>(buf.ndim);
+    for (py::ssize_t i = 0; i < buf.ndim; ++i) {
+        header.dims[i] = static_cast<long long>(buf.shape[static_cast<size_t>(i)]);
+    }
+    return header;
+}
+
+std::vector<py::ssize_t> py_shape_from_header(const TensorHeader &header) {
+    std::vector<py::ssize_t> shape;
+    shape.reserve(static_cast<size_t>(header.ndim));
+    for (long long i = 0; i < header.ndim; ++i) {
+        shape.push_back(static_cast<py::ssize_t>(header.dims[i]));
+    }
+    return shape;
+}
+
+void send_array(
+    int comm_f,
+    int dest,
+    int tag_shape,
+    int tag_data,
+    py::array_t<cdouble, py::array::c_style | py::array::forcecast> array) {
+
+    MPI_Comm comm = comm_from_fortran(comm_f);
+    py::buffer_info buf = array.request();
+    TensorHeader header = header_from_array(buf);
+    const size_t nbytes = static_cast<size_t>(buf.size) * sizeof(cdouble);
+
+    py::gil_scoped_release release;
+    mpi_send_bytes(&header, sizeof(header), dest, tag_shape, comm);
+    if (nbytes > 0) {
+        mpi_send_bytes(buf.ptr, nbytes, dest, tag_data, comm);
+    }
+}
+
+py::array_t<cdouble> recv_array(
+    int comm_f,
+    int source,
+    int tag_shape,
+    int tag_data) {
+
+    MPI_Comm comm = comm_from_fortran(comm_f);
+    TensorHeader header{};
+
+    {
+        py::gil_scoped_release release;
+        mpi_recv_bytes(&header, sizeof(header), source, tag_shape, comm);
+    }
+
+    const size_t numel = checked_numel(header);
+    std::vector<cdouble> payload(numel);
+    const size_t nbytes = numel * sizeof(cdouble);
+
+    if (nbytes > 0) {
+        py::gil_scoped_release release;
+        mpi_recv_bytes(payload.data(), nbytes, source, tag_data, comm);
+    }
+
+    py::array_t<cdouble> out(py_shape_from_header(header));
+    py::buffer_info out_buf = out.request();
+    if (nbytes > 0) {
+        std::memcpy(out_buf.ptr, payload.data(), nbytes);
+    }
+    return out;
+}
+
+class PendingSend {
+  public:
+    PendingSend(
+        int comm_f,
+        int dest,
+        py::array_t<cdouble, py::array::c_style | py::array::forcecast> array,
+        int tag_base)
+        : comm_(comm_from_fortran(comm_f)), array_(std::move(array)), complete_(false) {
+
+        py::buffer_info buf = array_.request();
+        header_ = header_from_array(buf);
+        const size_t nbytes = static_cast<size_t>(buf.size) * sizeof(cdouble);
+        if (nbytes > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::runtime_error("Non-blocking MPI tensor send is too large for one message.");
+        }
+
+        requests_.resize(nbytes > 0 ? 2 : 1);
+        {
+            py::gil_scoped_release release;
+            check_mpi(
+                MPI_Isend(
+                    &header_,
+                    static_cast<int>(sizeof(header_)),
+                    MPI_BYTE,
+                    dest,
+                    tag_base,
+                    comm_,
+                    &requests_[0]),
+                "MPI_Isend(header)");
+            if (nbytes > 0) {
+                check_mpi(
+                    MPI_Isend(
+                        buf.ptr,
+                        static_cast<int>(nbytes),
+                        MPI_BYTE,
+                        dest,
+                        tag_base + 1,
+                        comm_,
+                        &requests_[1]),
+                    "MPI_Isend(data)");
+            }
+        }
+    }
+
+    PendingSend(const PendingSend &) = delete;
+    PendingSend &operator=(const PendingSend &) = delete;
+
+    ~PendingSend() {
+        wait_noexcept();
+    }
+
+    void wait() {
+        if (complete_) {
+            return;
+        }
+        std::vector<MPI_Status> statuses(requests_.size());
+        {
+            py::gil_scoped_release release;
+            check_mpi(
+                MPI_Waitall(
+                    static_cast<int>(requests_.size()),
+                    requests_.data(),
+                    statuses.data()),
+                "MPI_Waitall(send)");
+        }
+        complete_ = true;
+    }
+
+  private:
+    void wait_noexcept() noexcept {
+        if (complete_ || requests_.empty()) {
+            return;
+        }
+        int finalized = 0;
+        MPI_Finalized(&finalized);
+        if (finalized) {
+            return;
+        }
+        std::vector<MPI_Status> statuses(requests_.size());
+        MPI_Waitall(
+            static_cast<int>(requests_.size()),
+            requests_.data(),
+            statuses.data());
+        complete_ = true;
+    }
+
+    MPI_Comm comm_;
+    TensorHeader header_{};
+    py::array_t<cdouble> array_;
+    std::vector<MPI_Request> requests_;
+    bool complete_;
+};
+
+class PendingRecv {
+  public:
+    PendingRecv(int comm_f, int source, int tag_base)
+        : comm_(comm_from_fortran(comm_f)), complete_(false) {
+
+        {
+            py::gil_scoped_release release;
+            mpi_recv_bytes(&header_, sizeof(header_), source, tag_base, comm_);
+        }
+
+        const size_t numel = checked_numel(header_);
+        payload_.resize(numel);
+        const size_t nbytes = numel * sizeof(cdouble);
+        if (nbytes > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::runtime_error("Non-blocking MPI tensor receive is too large for one message.");
+        }
+
+        if (nbytes == 0) {
+            complete_ = true;
+        } else {
+            py::gil_scoped_release release;
+            check_mpi(
+                MPI_Irecv(
+                    payload_.data(),
+                    static_cast<int>(nbytes),
+                    MPI_BYTE,
+                    source,
+                    tag_base + 1,
+                    comm_,
+                    &request_),
+                "MPI_Irecv(data)");
+        }
+    }
+
+    PendingRecv(const PendingRecv &) = delete;
+    PendingRecv &operator=(const PendingRecv &) = delete;
+
+    ~PendingRecv() {
+        wait_noexcept();
+    }
+
+    py::array_t<cdouble> wait() {
+        wait_impl();
+
+        const size_t nbytes = payload_.size() * sizeof(cdouble);
+        py::array_t<cdouble> out(py_shape_from_header(header_));
+        py::buffer_info out_buf = out.request();
+        if (nbytes > 0) {
+            std::memcpy(out_buf.ptr, payload_.data(), nbytes);
+        }
+        return out;
+    }
+
+  private:
+    void wait_impl() {
+        if (complete_) {
+            return;
+        }
+        MPI_Status status;
+        {
+            py::gil_scoped_release release;
+            check_mpi(MPI_Wait(&request_, &status), "MPI_Wait(recv)");
+        }
+        complete_ = true;
+    }
+
+    void wait_noexcept() noexcept {
+        if (complete_) {
+            return;
+        }
+        int finalized = 0;
+        MPI_Finalized(&finalized);
+        if (finalized) {
+            return;
+        }
+        MPI_Status status;
+        MPI_Wait(&request_, &status);
+        complete_ = true;
+    }
+
+    MPI_Comm comm_;
+    TensorHeader header_{};
+    std::vector<cdouble> payload_;
+    MPI_Request request_{};
+    bool complete_;
+};
+
+py::array_t<cdouble> boundary_left_exchange(
+    int comm_f,
+    int right_rank,
+    py::array_t<cdouble, py::array::c_style | py::array::forcecast> tensor,
+    int tag_base) {
+
+    send_array(comm_f, right_rank, tag_base, tag_base + 1, tensor);
+    return recv_array(comm_f, right_rank, tag_base + 2, tag_base + 3);
+}
+
+py::array_t<cdouble> boundary_right_recv(
+    int comm_f,
+    int left_rank,
+    int tag_base) {
+
+    return recv_array(comm_f, left_rank, tag_base, tag_base + 1);
+}
+
+void boundary_right_send(
+    int comm_f,
+    int left_rank,
+    py::array_t<cdouble, py::array::c_style | py::array::forcecast> tensor,
+    int tag_base) {
+
+    send_array(comm_f, left_rank, tag_base + 2, tag_base + 3, tensor);
+}
+
+py::object boundary_phase1(
+    int comm_f,
+    int left_rank,
+    int right_rank,
+    py::object left_tensor,
+    int tag_base) {
+
+    MPI_Comm comm = comm_from_fortran(comm_f);
+    int rank = 0;
+    check_mpi(MPI_Comm_rank(comm, &rank), "MPI_Comm_rank");
+
+    if (rank == left_rank) {
+        if (left_tensor.is_none()) {
+            throw std::runtime_error("boundary_phase1 left rank requires a tensor.");
+        }
+        auto tensor = left_tensor.cast<
+            py::array_t<cdouble, py::array::c_style | py::array::forcecast>>();
+        send_array(comm_f, right_rank, tag_base, tag_base + 1, tensor);
+        return py::none();
+    }
+
+    if (rank == right_rank) {
+        return recv_array(comm_f, left_rank, tag_base, tag_base + 1);
+    }
+
+    return py::none();
+}
+
+py::object boundary_phase2(
+    int comm_f,
+    int left_rank,
+    int right_rank,
+    py::object updated_left_tensor,
+    int tag_base) {
+
+    MPI_Comm comm = comm_from_fortran(comm_f);
+    int rank = 0;
+    check_mpi(MPI_Comm_rank(comm, &rank), "MPI_Comm_rank");
+
+    if (rank == right_rank) {
+        if (updated_left_tensor.is_none()) {
+            throw std::runtime_error("boundary_phase2 right rank requires a tensor.");
+        }
+        auto tensor = updated_left_tensor.cast<
+            py::array_t<cdouble, py::array::c_style | py::array::forcecast>>();
+        send_array(comm_f, left_rank, tag_base + 2, tag_base + 3, tensor);
+        return py::none();
+    }
+
+    if (rank == left_rank) {
+        return recv_array(comm_f, right_rank, tag_base + 2, tag_base + 3);
+    }
+
+    return py::none();
+}
+
+void send_tensor(
+    int comm_f,
+    int dest,
+    py::array_t<cdouble, py::array::c_style | py::array::forcecast> tensor,
+    int tag_base) {
+
+    send_array(comm_f, dest, tag_base, tag_base + 1, tensor);
+}
+
+py::array_t<cdouble> recv_tensor(
+    int comm_f,
+    int source,
+    int tag_base) {
+
+    return recv_array(comm_f, source, tag_base, tag_base + 1);
+}
+
+int site_rank_for_ranges(
+    int site,
+    const std::vector<int> &rank_starts,
+    const std::vector<int> &rank_ends) {
+
+    if (rank_starts.size() != rank_ends.size() || rank_starts.empty()) {
+        throw std::runtime_error("Invalid rank range vectors.");
+    }
+    for (size_t r = 0; r < rank_starts.size(); ++r) {
+        if (rank_starts[r] <= site && site < rank_ends[r]) {
+            return static_cast<int>(r);
+        }
+    }
+    std::ostringstream oss;
+    oss << "Site " << site << " is outside rank ranges.";
+    throw std::runtime_error(oss.str());
+}
+
+int gate_owner_for_ranges(
+    int q0,
+    int q1,
+    const std::vector<int> &rank_starts,
+    const std::vector<int> &rank_ends) {
+
+    if (q1 < 0) {
+        return site_rank_for_ranges(q0, rank_starts, rank_ends);
+    }
+
+    const int lo = std::min(q0, q1);
+    const int hi = std::max(q0, q1);
+    const int lo_rank = site_rank_for_ranges(lo, rank_starts, rank_ends);
+    const int hi_rank = site_rank_for_ranges(hi, rank_starts, rank_ends);
+    return lo_rank == hi_rank ? lo_rank : -1;
+}
+
+py::list plan_gate_runs(
+    const std::vector<int> &rank_starts,
+    const std::vector<int> &rank_ends,
+    const std::vector<std::pair<int, int>> &gate_sites) {
+
+    py::list out;
+    size_t idx = 0;
+    while (idx < gate_sites.size()) {
+        const auto [q0, q1] = gate_sites[idx];
+        const int owner = gate_owner_for_ranges(q0, q1, rank_starts, rank_ends);
+        if (owner < 0) {
+            out.append(py::make_tuple(1, -1, static_cast<int>(idx), static_cast<int>(idx + 1)));
+            ++idx;
+            continue;
+        }
+
+        const size_t start = idx;
+        ++idx;
+        while (idx < gate_sites.size()) {
+            const auto [nq0, nq1] = gate_sites[idx];
+            const int next_owner = gate_owner_for_ranges(nq0, nq1, rank_starts, rank_ends);
+            if (next_owner != owner) {
+                break;
+            }
+            ++idx;
+        }
+        out.append(py::make_tuple(
+            0,
+            owner,
+            static_cast<int>(start),
+            static_cast<int>(idx)));
+    }
+    return out;
+}
+
+int allreduce_max_int(int comm_f, int value) {
+    MPI_Comm comm = comm_from_fortran(comm_f);
+    int result = 0;
+    {
+        py::gil_scoped_release release;
+        check_mpi(
+            MPI_Allreduce(&value, &result, 1, MPI_INT, MPI_MAX, comm),
+            "MPI_Allreduce");
+    }
+    return result;
+}
+
+void barrier(int comm_f) {
+    MPI_Comm comm = comm_from_fortran(comm_f);
+    py::gil_scoped_release release;
+    check_mpi(MPI_Barrier(comm), "MPI_Barrier");
+}
+
+int comm_rank(int comm_f) {
+    MPI_Comm comm = comm_from_fortran(comm_f);
+    int rank = 0;
+    check_mpi(MPI_Comm_rank(comm, &rank), "MPI_Comm_rank");
+    return rank;
+}
+
+int comm_size(int comm_f) {
+    MPI_Comm comm = comm_from_fortran(comm_f);
+    int size = 0;
+    check_mpi(MPI_Comm_size(comm, &size), "MPI_Comm_size");
+    return size;
+}
+
+py::object gather_string(int comm_f, const std::string &value, int root) {
+    MPI_Comm comm = comm_from_fortran(comm_f);
+    int rank = 0;
+    int size = 0;
+    check_mpi(MPI_Comm_rank(comm, &rank), "MPI_Comm_rank");
+    check_mpi(MPI_Comm_size(comm, &size), "MPI_Comm_size");
+
+    const long long local_len = static_cast<long long>(value.size());
+    std::vector<long long> lengths;
+    if (rank == root) {
+        lengths.resize(static_cast<size_t>(size));
+    }
+
+    {
+        py::gil_scoped_release release;
+        check_mpi(
+            MPI_Gather(
+                &local_len,
+                1,
+                MPI_LONG_LONG,
+                rank == root ? lengths.data() : nullptr,
+                1,
+                MPI_LONG_LONG,
+                root,
+                comm),
+            "MPI_Gather(lengths)");
+    }
+
+    std::vector<int> counts;
+    std::vector<int> displs;
+    std::vector<char> recvbuf;
+    if (rank == root) {
+        counts.resize(static_cast<size_t>(size));
+        displs.resize(static_cast<size_t>(size));
+        long long total = 0;
+        for (int i = 0; i < size; ++i) {
+            if (lengths[static_cast<size_t>(i)] > std::numeric_limits<int>::max()) {
+                throw std::runtime_error("gather_string payload exceeds MPI int count.");
+            }
+            counts[static_cast<size_t>(i)] = static_cast<int>(lengths[static_cast<size_t>(i)]);
+            if (total > std::numeric_limits<int>::max()) {
+                throw std::runtime_error("gather_string total payload exceeds MPI int displacement.");
+            }
+            displs[static_cast<size_t>(i)] = static_cast<int>(total);
+            total += lengths[static_cast<size_t>(i)];
+        }
+        if (total > std::numeric_limits<int>::max()) {
+            throw std::runtime_error("gather_string total payload exceeds MPI int count.");
+        }
+        recvbuf.resize(static_cast<size_t>(total));
+    }
+
+    {
+        py::gil_scoped_release release;
+        check_mpi(
+            MPI_Gatherv(
+                value.data(),
+                static_cast<int>(value.size()),
+                MPI_CHAR,
+                rank == root ? recvbuf.data() : nullptr,
+                rank == root ? counts.data() : nullptr,
+                rank == root ? displs.data() : nullptr,
+                MPI_CHAR,
+                root,
+                comm),
+            "MPI_Gatherv(strings)");
+    }
+
+    if (rank != root) {
+        return py::none();
+    }
+
+    py::list out;
+    for (int i = 0; i < size; ++i) {
+        const int off = displs[static_cast<size_t>(i)];
+        const int n = counts[static_cast<size_t>(i)];
+        out.append(py::str(recvbuf.data() + off, static_cast<size_t>(n)));
+    }
+    return out;
+}
+
+py::dict mpi_status() {
+    int initialized = 0;
+    int finalized = 0;
+    MPI_Initialized(&initialized);
+    MPI_Finalized(&finalized);
+
+    py::dict d;
+    d["initialized"] = initialized != 0;
+    d["finalized"] = finalized != 0;
+    if (initialized && !finalized) {
+        char version[MPI_MAX_LIBRARY_VERSION_STRING];
+        int len = 0;
+        MPI_Get_library_version(version, &len);
+        d["library_version"] = std::string(version, static_cast<size_t>(len));
+    }
+    return d;
+}
+
+// ---- End merged MPIMPS MPI helpers ----
+
+TensorHeader header_from_mps_tensor(const MPSTensor& tensor) {
+    if (tensor.shape.size() > static_cast<std::size_t>(kMaxNdim)) {
+        throw std::runtime_error("Persistent MPI tensor rank is outside supported range.");
+    }
+    TensorHeader header{};
+    header.ndim = static_cast<long long>(tensor.shape.size());
+    for (std::size_t i = 0; i < tensor.shape.size(); ++i) {
+        header.dims[i] = static_cast<long long>(tensor.shape[i]);
+    }
+    return header;
+}
+
+void send_mps_tensor(
+    MPI_Comm comm,
+    int dest,
+    int tag_shape,
+    int tag_data,
+    const MPSTensor& tensor
+) {
+    TensorHeader header = header_from_mps_tensor(tensor);
+    const size_t nbytes = tensor.data.size() * sizeof(cdouble);
+    mpi_send_bytes(&header, sizeof(header), dest, tag_shape, comm);
+    if (nbytes > 0) {
+        mpi_send_bytes(tensor.data.data(), nbytes, dest, tag_data, comm);
+    }
+}
+
+MPSTensor recv_mps_tensor(
+    MPI_Comm comm,
+    int source,
+    int tag_shape,
+    int tag_data
+) {
+    TensorHeader header{};
+    mpi_recv_bytes(&header, sizeof(header), source, tag_shape, comm);
+    MPSTensor tensor;
+    tensor.shape.reserve(static_cast<std::size_t>(header.ndim));
+    for (long long i = 0; i < header.ndim; ++i) {
+        tensor.shape.push_back(static_cast<py::ssize_t>(header.dims[i]));
+    }
+    tensor.data.resize(checked_numel(header));
+    const size_t nbytes = tensor.data.size() * sizeof(cdouble);
+    if (nbytes > 0) {
+        mpi_recv_bytes(tensor.data.data(), nbytes, source, tag_data, comm);
+    }
+    return tensor;
+}
+
+void PersistentMPSExecutor::mpi_boundary_left_exchange(
+    int comm_f,
+    int right_rank,
+    std::size_t local_site,
+    int tag_base
+) {
+    if (local_site >= chain_.size()) {
+        throw std::runtime_error(
+            "PersistentMPSExecutor MPI left boundary local site out of range.");
+    }
+    MPI_Comm comm = comm_from_fortran(comm_f);
+    {
+        py::gil_scoped_release release;
+        send_mps_tensor(comm, right_rank, tag_base, tag_base + 1, chain_[local_site]);
+        chain_[local_site] = recv_mps_tensor(
+            comm,
+            right_rank,
+            tag_base + 2,
+            tag_base + 3);
+    }
+    ++boundary_left_calls_;
+    max_tensor_size_ = std::max(max_tensor_size_, chain_[local_site].data.size());
+}
+
+void PersistentMPSExecutor::mpi_boundary_right_apply(
+    int comm_f,
+    int left_rank,
+    std::size_t local_site,
+    py::array gate_matrix,
+    int absorb,
+    double cutoff,
+    int cutoff_mode,
+    int max_bond,
+    int renorm,
+    int tag_base
+) {
+    if (local_site >= chain_.size()) {
+        throw std::runtime_error(
+            "PersistentMPSExecutor MPI right boundary local site out of range.");
+    }
+    std::vector<std::complex<double>> gate = complex_vector_from_py_array(gate_matrix);
+    MPI_Comm comm = comm_from_fortran(comm_f);
+    auto t0 = std::chrono::high_resolution_clock::now();
+    {
+        py::gil_scoped_release release;
+        MPSTensor left = recv_mps_tensor(comm, left_rank, tag_base, tag_base + 1);
+        adjacent_gate_split_core(
+            left,
+            chain_[local_site],
+            gate.data(),
+            absorb,
+            cutoff,
+            cutoff_mode,
+            max_bond,
+            renorm,
+            nullptr
+        );
+        send_mps_tensor(comm, left_rank, tag_base + 2, tag_base + 3, left);
+        max_tensor_size_ = std::max(max_tensor_size_, left.data.size());
+    }
+    const double elapsed = std::chrono::duration<double>(
+        std::chrono::high_resolution_clock::now() - t0).count();
+    t_boundary_right_s_ += elapsed;
+    ++boundary_right_calls_;
+    max_tensor_size_ = std::max(max_tensor_size_, chain_[local_site].data.size());
+}
+
+py::list run_mps_left_canonicalize(
+    py::list tensor_chain,
+    int start,
+    int stop,
+    bool normalize
+) {
+    std::vector<MPSTensor> chain;
+    extract_chain_from_py(tensor_chain, chain);
+    const int n_sites = static_cast<int>(chain.size());
+    if (start < 0) start = 0;
+    if (stop >= n_sites) stop = n_sites - 1;
+
+    {
+        py::gil_scoped_release release;
+        for (int i = start; i < stop; ++i) {
+            canonize_bond_mps(chain, static_cast<std::size_t>(i));
+        }
+        if (normalize && !chain.empty()) {
+            auto& last = chain.back();
+            double norm_sq = 0.0;
+            for (const auto& v : last.data) {
+                norm_sq += std::norm(v);
+            }
+            double factor = std::sqrt(norm_sq);
+            if (factor > 0.0) {
+                for (auto& v : last.data) v /= factor;
+            }
+        }
+    }
+    return write_chain_to_py(chain);
+}
+
+py::list run_mps_right_canonicalize(
+    py::list tensor_chain,
+    int start,
+    int stop,
+    bool normalize
+) {
+    std::vector<MPSTensor> chain;
+    extract_chain_from_py(tensor_chain, chain);
+    const int n_sites = static_cast<int>(chain.size());
+    if (start >= n_sites) start = n_sites - 1;
+    if (stop < 0) stop = 0;
+
+    {
+        py::gil_scoped_release release;
+        for (int i = start; i > stop; --i) {
+            right_canonize_site_mps(chain, static_cast<std::size_t>(i));
+        }
+        if (normalize && !chain.empty()) {
+            auto& first = chain.front();
+            double norm_sq = 0.0;
+            for (const auto& v : first.data) {
+                norm_sq += std::norm(v);
+            }
+            double factor = std::sqrt(norm_sq);
+            if (factor > 0.0) {
+                for (auto& v : first.data) v /= factor;
+            }
+        }
+    }
+    return write_chain_to_py(chain);
+}
+
+py::list run_mps_shift_orthogonality_center(
+    py::list tensor_chain,
+    int current,
+    int new_center
+) {
+    std::vector<MPSTensor> chain;
+    extract_chain_from_py(tensor_chain, chain);
+    const int n_sites = static_cast<int>(chain.size());
+
+    {
+        py::gil_scoped_release release;
+        if (new_center > current) {
+            for (int i = current; i < new_center && i < n_sites - 1; ++i) {
+                canonize_bond_mps(chain, static_cast<std::size_t>(i));
+            }
+        } else {
+            for (int i = current; i > new_center && i > 0; --i) {
+                right_canonize_site_mps(chain, static_cast<std::size_t>(i));
+            }
+        }
+    }
+    return write_chain_to_py(chain);
 }
 
 py::tuple adjacent_gate_split(
@@ -4225,7 +6898,15 @@ py::list batch_adjacent_gate_split(
 
 
 PYBIND11_MODULE(_tensor_cxx, m) {
+    // Required for numpy C API. numpy 2.x import_array() uses return NULL,
+    // which conflicts with pybind11's void module init. Work around it.
+    if (_import_array() < 0) {
+        PyErr_Print();
+        PyErr_SetString(PyExc_ImportError, "numpy.core.multiarray failed to import");
+        throw py::error_already_set();
+    }
     m.doc() = "Small C++ helpers for quimb tensor hot paths";
+    ensure_mkl_loaded();  // Eagerly init MKL if QUIMB_USE_MKL_BLAS=1
     m.def("axis_map", &axis_map, "Map target labels to source axis positions");
     m.def(
         "matrix_svd_split",
@@ -4245,13 +6926,239 @@ PYBIND11_MODULE(_tensor_cxx, m) {
     m.def(
         "run_mps_gates",
         &run_mps_gates,
-        "Process all adjacent MPS gates in C++, eliminating Python overhead"
+        "Process all adjacent MPS gates in C++, eliminating Python overhead",
+        py::arg("tensor_chain"), py::arg("gate_matrices"), py::arg("gate_sites"),
+        py::arg("absorb"), py::arg("cutoff"), py::arg("cutoff_mode"),
+        py::arg("max_bond"), py::arg("renorm"),
+        py::arg("gate_types") = py::list()
     );
     m.def(
         "run_mps_all_gates",
         &run_mps_all_gates,
         "Process all MPS gates (adjacent + non-adjacent) in C++, single conversion"
     );
+    py::class_<PersistentMPSExecutor>(
+        m,
+        "PersistentMPSExecutor",
+        "Persistent C++ owner for one rank-local MPS tensor chain and gate program"
+    )
+        .def(py::init<>())
+        .def(py::init<py::list>(), py::arg("tensor_chain"))
+        .def("load", &PersistentMPSExecutor::load, py::arg("tensor_chain"))
+        .def("num_sites", &PersistentMPSExecutor::num_sites)
+        .def(
+            "load_program",
+            &PersistentMPSExecutor::load_program,
+            py::arg("gate_matrices"),
+            py::arg("gate_sites"),
+            py::arg("gate_types")
+        )
+        .def(
+            "run_program",
+            &PersistentMPSExecutor::run_program,
+            py::arg("absorb"),
+            py::arg("cutoff"),
+            py::arg("cutoff_mode"),
+            py::arg("max_bond"),
+            py::arg("renorm")
+        )
+        .def(
+            "apply_gates",
+            &PersistentMPSExecutor::apply_gates,
+            py::arg("gate_matrices"),
+            py::arg("gate_sites"),
+            py::arg("gate_types"),
+            py::arg("absorb"),
+            py::arg("cutoff"),
+            py::arg("cutoff_mode"),
+            py::arg("max_bond"),
+            py::arg("renorm")
+        )
+        .def(
+            "apply_boundary_right",
+            &PersistentMPSExecutor::apply_boundary_right,
+            py::arg("left_tensor"),
+            py::arg("local_site"),
+            py::arg("gate_matrix"),
+            py::arg("absorb"),
+            py::arg("cutoff"),
+            py::arg("cutoff_mode"),
+            py::arg("max_bond"),
+            py::arg("renorm")
+        )
+        .def(
+            "mpi_boundary_left_exchange",
+            &PersistentMPSExecutor::mpi_boundary_left_exchange,
+            py::arg("comm_f"),
+            py::arg("right_rank"),
+            py::arg("local_site"),
+            py::arg("tag_base")
+        )
+        .def(
+            "mpi_boundary_right_apply",
+            &PersistentMPSExecutor::mpi_boundary_right_apply,
+            py::arg("comm_f"),
+            py::arg("left_rank"),
+            py::arg("local_site"),
+            py::arg("gate_matrix"),
+            py::arg("absorb"),
+            py::arg("cutoff"),
+            py::arg("cutoff_mode"),
+            py::arg("max_bond"),
+            py::arg("renorm"),
+            py::arg("tag_base")
+        )
+        .def("get_tensor", &PersistentMPSExecutor::get_tensor, py::arg("site"))
+        .def("set_tensor", &PersistentMPSExecutor::set_tensor, py::arg("site"), py::arg("tensor"))
+        .def("to_list", &PersistentMPSExecutor::to_list)
+        .def("max_bond_dim", &PersistentMPSExecutor::max_bond_dim)
+        .def("stats", &PersistentMPSExecutor::stats);
+    py::class_<PersistentRoutingState>(
+        m,
+        "PersistentRoutingState",
+        "Persistent C++ routing layout state and dynamic-route compiler"
+    )
+        .def(py::init<>())
+        .def(py::init<int>(), py::arg("n_sites"))
+        .def("reset", &PersistentRoutingState::reset, py::arg("n_sites"))
+        .def("set_layout", &PersistentRoutingState::set_layout, py::arg("physical_to_logical"))
+        .def("physical_to_logical", &PersistentRoutingState::physical_to_logical)
+        .def("logical_to_physical", &PersistentRoutingState::logical_to_physical)
+        .def("has_layout", &PersistentRoutingState::has_layout)
+        .def("estimate_static_swaps", &PersistentRoutingState::estimate_static_swaps, py::arg("gates"))
+        .def("estimate_dynamic_swaps", &PersistentRoutingState::estimate_dynamic_swaps, py::arg("gates"))
+        .def(
+            "compile_dynamic",
+            &PersistentRoutingState::compile_dynamic,
+            py::arg("gates"),
+            py::arg("rank_by_site"),
+            py::arg("lookahead")
+        )
+        .def("stats", &PersistentRoutingState::stats);
+
+    py::class_<PendingSend>(m, "PendingSend")
+        .def("wait", &PendingSend::wait);
+    py::class_<PendingRecv>(m, "PendingRecv")
+        .def("wait", &PendingRecv::wait);
+    m.def(
+        "boundary_left_exchange",
+        &boundary_left_exchange,
+        py::arg("comm_f"),
+        py::arg("right_rank"),
+        py::arg("tensor"),
+        py::arg("tag_base") = 10000,
+        "Send a left-boundary tensor and receive its updated value using C++ MPI.");
+    m.def(
+        "boundary_right_recv",
+        &boundary_right_recv,
+        py::arg("comm_f"),
+        py::arg("left_rank"),
+        py::arg("tag_base") = 10000,
+        "Receive a left-boundary tensor using C++ MPI.");
+    m.def(
+        "boundary_right_send",
+        &boundary_right_send,
+        py::arg("comm_f"),
+        py::arg("left_rank"),
+        py::arg("tensor"),
+        py::arg("tag_base") = 10000,
+        "Return an updated left-boundary tensor using C++ MPI.");
+    m.def(
+        "boundary_phase1",
+        &boundary_phase1,
+        py::arg("comm_f"),
+        py::arg("left_rank"),
+        py::arg("right_rank"),
+        py::arg("left_tensor"),
+        py::arg("tag_base") = 10000,
+        "C++ controlled first phase of a boundary exchange.");
+    m.def(
+        "boundary_phase2",
+        &boundary_phase2,
+        py::arg("comm_f"),
+        py::arg("left_rank"),
+        py::arg("right_rank"),
+        py::arg("updated_left_tensor"),
+        py::arg("tag_base") = 10000,
+        "C++ controlled return phase of a boundary exchange.");
+    m.def(
+        "send_tensor",
+        &send_tensor,
+        py::arg("comm_f"),
+        py::arg("dest"),
+        py::arg("tensor"),
+        py::arg("tag_base") = 22000,
+        "Send one complex128 tensor using C++ MPI.");
+    m.def(
+        "isend_tensor",
+        [](int comm_f,
+           int dest,
+           py::array_t<cdouble, py::array::c_style | py::array::forcecast> tensor,
+           int tag_base) {
+            return std::make_unique<PendingSend>(
+                comm_f,
+                dest,
+                std::move(tensor),
+                tag_base);
+        },
+        py::arg("comm_f"),
+        py::arg("dest"),
+        py::arg("tensor"),
+        py::arg("tag_base") = 22000,
+        "Start a non-blocking complex128 tensor send using C++ MPI.");
+    m.def(
+        "recv_tensor",
+        &recv_tensor,
+        py::arg("comm_f"),
+        py::arg("source"),
+        py::arg("tag_base") = 22000,
+        "Receive one complex128 tensor using C++ MPI.");
+    m.def(
+        "irecv_tensor",
+        [](int comm_f, int source, int tag_base) {
+            return std::make_unique<PendingRecv>(comm_f, source, tag_base);
+        },
+        py::arg("comm_f"),
+        py::arg("source"),
+        py::arg("tag_base") = 22000,
+        "Receive tensor metadata and start a non-blocking tensor data receive using C++ MPI.");
+    m.def(
+        "plan_gate_runs",
+        &plan_gate_runs,
+        py::arg("rank_starts"),
+        py::arg("rank_ends"),
+        py::arg("gate_sites"),
+        "Plan contiguous local runs and boundary singleton segments in C++.");
+    m.def(
+        "allreduce_max_int",
+        &allreduce_max_int,
+        py::arg("comm_f"),
+        py::arg("value"),
+        "Compute an integer max reduction using C++ MPI.");
+    m.def(
+        "barrier",
+        &barrier,
+        py::arg("comm_f"),
+        "Synchronize all ranks using C++ MPI.");
+    m.def(
+        "comm_rank",
+        &comm_rank,
+        py::arg("comm_f"),
+        "Return rank for an MPI communicator.");
+    m.def(
+        "comm_size",
+        &comm_size,
+        py::arg("comm_f"),
+        "Return size for an MPI communicator.");
+    m.def(
+        "gather_string",
+        &gather_string,
+        py::arg("comm_f"),
+        py::arg("value"),
+        py::arg("root") = 0,
+        "Gather UTF-8/string payloads to root using C++ MPI.");
+    m.def("mpi_status", &mpi_status, "Return MPI initialization/library status.");
+
     m.def(
         "run_single_long_range_gate",
         &run_single_long_range_gate,
@@ -4271,6 +7178,21 @@ PYBIND11_MODULE(_tensor_cxx, m) {
         "batch_adjacent_gate_split",
         &batch_adjacent_gate_split,
         "Batch adjacent gate + split with OpenMP parallelism"
+    );
+    m.def(
+        "run_mps_left_canonicalize",
+        &run_mps_left_canonicalize,
+        "Left canonicalize MPS chain in C++"
+    );
+    m.def(
+        "run_mps_right_canonicalize",
+        &run_mps_right_canonicalize,
+        "Right canonicalize MPS chain in C++"
+    );
+    m.def(
+        "run_mps_shift_orthogonality_center",
+        &run_mps_shift_orthogonality_center,
+        "Shift MPS orthogonality center in C++"
     );
 
     m.def("get_adj_gate_timing", []() -> py::dict {
@@ -4303,6 +7225,44 @@ PYBIND11_MODULE(_tensor_cxx, m) {
         d["max_minmn"] = g_run_mps_timing.max_minmn;
         return d;
     }, "Get timing breakdown for run_mps_gates");
+
+    m.def("get_run_mps_all_gates_timing", []() -> py::dict {
+        py::dict d;
+        d["call_count"] = g_run_mps_all_gates_timing.call_count.load();
+        d["total_gates"] = g_run_mps_all_gates_timing.total_gates.load();
+        d["single_gates"] = g_run_mps_all_gates_timing.single_gates.load();
+        d["adj_gates"] = g_run_mps_all_gates_timing.adj_gates.load();
+        d["long_range_gates"] = g_run_mps_all_gates_timing.long_range_gates.load();
+        d["batch_count"] = g_run_mps_all_gates_timing.batch_count.load();
+        d["sequential_count"] = g_run_mps_all_gates_timing.sequential_count.load();
+        d["t_extract"] = g_run_mps_all_gates_timing.t_extract_us.load() * 1e-6;
+        d["t_compute"] = g_run_mps_all_gates_timing.t_compute_us.load() * 1e-6;
+        d["t_writeback"] = g_run_mps_all_gates_timing.t_writeback_us.load() * 1e-6;
+        d["t_single"] = g_run_mps_all_gates_timing.t_single_us.load() * 1e-6;
+        d["t_adj"] = g_run_mps_all_gates_timing.t_adj_us.load() * 1e-6;
+        d["t_long_range"] = g_run_mps_all_gates_timing.t_long_range_us.load() * 1e-6;
+        d["t_batch_decision"] = g_run_mps_all_gates_timing.t_batch_decision_us.load() * 1e-6;
+        d["max_tensor_size"] = g_run_mps_all_gates_timing.max_tensor_size.load();
+        d["last_t_extract"] = g_run_mps_all_gates_timing.last_t_extract;
+        d["last_t_compute"] = g_run_mps_all_gates_timing.last_t_compute;
+        d["last_t_writeback"] = g_run_mps_all_gates_timing.last_t_writeback;
+        d["last_t_single"] = g_run_mps_all_gates_timing.last_t_single;
+        d["last_t_adj"] = g_run_mps_all_gates_timing.last_t_adj;
+        d["last_t_long_range"] = g_run_mps_all_gates_timing.last_t_long_range;
+        d["last_t_batch_decision"] = g_run_mps_all_gates_timing.last_t_batch_decision;
+        d["last_total_gates"] = g_run_mps_all_gates_timing.last_total_gates;
+        d["last_max_tensor_size"] = g_run_mps_all_gates_timing.last_max_tensor_size;
+        return d;
+    }, "Get timing breakdown for run_mps_all_gates");
+
+    m.def("get_hybrid_qr_stats", []() -> py::dict {
+        py::dict d;
+        d["qr_tries"] = g_hybrid_qr_tries.load();
+        d["qr_hits"] = g_hybrid_qr_hits.load();
+        d["svd_hits"] = g_hybrid_svd_hits.load();
+        d["last_mn"] = g_hybrid_last_mn.load();
+        return d;
+    }, "Get hybrid QR/SVD hit statistics");
 
     m.def("get_svd_profile_stats", []() -> py::dict {
         SVDProfile& prof = get_svd_profile();
@@ -4358,4 +7318,724 @@ PYBIND11_MODULE(_tensor_cxx, m) {
 
         return d;
     }, "Get SVD profiling statistics");
+
+    m.def("get_global_svd_profile", []() -> py::dict {
+        py::dict d;
+        d["svd_count"] = g_svd_profile.svd_count.load();
+        d["svd_time_s"] = g_svd_profile.svd_time_us.load() / 1e6;
+        d["copy_time_s"] = g_svd_profile.copy_time_us.load() / 1e6;
+        d["gemm_time_s"] = g_svd_profile.gemm_time_us.load() / 1e6;
+        d["qr_time_s"] = g_qr_time_us.load() / 1e6;
+        d["largest_m"] = g_svd_profile.largest_m.load();
+        d["largest_n"] = g_svd_profile.largest_n.load();
+        return d;
+    }, "Get global SVD timing (always active)");
+
+
+    // ---- TN SSA Contraction Executor ----
+    // Executes the SSA contraction loop in C++.
+    // Uses numpy C API (PyArray_Transpose, PyArray_Newshape) and direct
+    // cblas_zgemm for matmul, eliminating Python attribute lookup and
+    // method call overhead per step.
+    //
+    // Plan entry format (converted from cotengra by Python wrapper):
+    //   (pi, li, ri, (axes_l_tuple, axes_r_tuple), perm_tuple_or_empty)
+
+    m.def("execute_ssa", [](
+        const std::vector<py::object>& arrays,
+        const std::vector<py::object>& plan
+    ) -> py::object {
+        using cd = std::complex<double>;
+        const cd alpha{1.0, 0.0};
+        const cd beta{0.0, 0.0};
+
+        // Pre-parse plan into C++ structs (one-time Python overhead)
+        struct Step {
+            int pi, li, ri;
+            std::vector<int> axes_l, axes_r, perm;
+            py::object step3;  // raw step[3] for einsum/single-operand steps
+        };
+        std::vector<Step> steps;
+        int max_idx = (int)arrays.size() - 1;
+        steps.reserve(plan.size());
+        for (const auto& step_obj : plan) {
+            py::tuple step = py::cast<py::tuple>(step_obj);
+            Step s;
+            s.pi = py::cast<int>(step[0]);
+            s.li = py::cast<int>(step[1]);
+            s.ri = py::cast<int>(step[2]);
+            max_idx = std::max({max_idx, s.pi, s.li, s.ri});
+
+            // Store raw step[3] for einsum/single-operand detection
+            s.step3 = step[3];
+
+            // Try to parse as tensordot: step[3] = ((axes_l, axes_r),)
+            try {
+                py::tuple axes_sub = py::cast<py::tuple>(step[3]);
+                py::tuple al = py::cast<py::tuple>(axes_sub[0]);
+                py::tuple ar = py::cast<py::tuple>(axes_sub[1]);
+                s.axes_l.reserve(al.size());
+                s.axes_r.reserve(ar.size());
+                for (int i = 0; i < (int)al.size(); i++)
+                    s.axes_l.push_back(py::cast<int>(al[i]));
+                for (int i = 0; i < (int)ar.size(); i++)
+                    s.axes_r.push_back(py::cast<int>(ar[i]));
+            } catch (...) {
+                // Not a tensordot step (einsum or single-operand)
+                s.axes_l.clear();
+                s.axes_r.clear();
+            }
+
+            // step[4] = () or (p0, p1, ...)
+            py::tuple pt = py::cast<py::tuple>(step[4]);
+            s.perm.reserve(pt.size());
+            for (int i = 0; i < (int)pt.size(); i++)
+                s.perm.push_back(py::cast<int>(pt[i]));
+
+            steps.push_back(std::move(s));
+        }
+
+        // SSA temp storage
+        std::vector<py::object> temps(max_idx + 1, py::none());
+        for (int i = 0; i < (int)arrays.size(); i++)
+            temps[i] = arrays[i];
+
+        // Get numpy module for single-operand steps
+        py::object np_einsum;
+
+        // SSA contraction loop
+        for (const auto& s : steps) {
+            // Handle single-operand steps (ri == -1)
+            if (s.ri == -1) {
+                // step[3] = (einsum_eq_string,)
+                py::tuple arg_tuple = py::cast<py::tuple>(s.step3);
+                std::string eq = py::cast<std::string>(arg_tuple[0]);
+                py::object src = temps[s.li];
+                temps[s.li] = py::none();
+                if (!np_einsum) np_einsum = py::module_::import("numpy").attr("einsum");
+                temps[s.pi] = np_einsum(eq, src);
+                continue;
+            }
+
+            // Check if this is a tensordot step or einsum step
+            // tensordot: step[3] = ((axes_l, axes_r),)  (tuple of two tuples)
+            // einsum: step[3] = (eq_string,)  (tuple of one string)
+            py::tuple step3 = py::cast<py::tuple>(s.step3);
+            bool is_einsum = false;
+            if (step3.size() == 1) {
+                // Could be a string (einsum) or a single tuple
+                try {
+                    py::cast<std::string>(step3[0]);
+                    is_einsum = true;
+                } catch (...) {
+                    // Not a string, treat as tensordot with single axis
+                }
+            }
+
+            if (is_einsum) {
+                // Einsum two-operand step
+                std::string eq = py::cast<std::string>(step3[0]);
+                py::object l_arr = temps[s.li];
+                py::object r_arr = temps[s.ri];
+                temps[s.li] = py::none();
+                temps[s.ri] = py::none();
+                if (!np_einsum) np_einsum = py::module_::import("numpy").attr("einsum");
+                temps[s.pi] = np_einsum(eq, l_arr, r_arr);
+                continue;
+            }
+            py::object a_arr = temps[s.li];
+            py::object b_arr = temps[s.ri];
+            temps[s.li] = py::none();
+            temps[s.ri] = py::none();
+
+            int out_ndim = 0;
+            try {
+            // Get numpy array objects via C API (NPY_ARRAY_IN_ARRAY guarantees C-contiguous)
+            PyArrayObject* a_pyarr = (PyArrayObject*)PyArray_FROM_OTF(a_arr.ptr(), NPY_COMPLEX128, NPY_ARRAY_IN_ARRAY);
+            PyArrayObject* b_pyarr = (PyArrayObject*)PyArray_FROM_OTF(b_arr.ptr(), NPY_COMPLEX128, NPY_ARRAY_IN_ARRAY);
+            if (!a_pyarr || !b_pyarr) throw py::error_already_set();
+
+            int l_ndim = PyArray_NDIM(a_pyarr);
+            int r_ndim = PyArray_NDIM(b_pyarr);
+            npy_intp* a_sh = PyArray_DIMS(a_pyarr);
+            npy_intp* b_sh = PyArray_DIMS(b_pyarr);
+            int n_con = (int)s.axes_l.size();
+
+            // Compute keep dims (not contracted)
+            int l_keep_arr[32], r_keep_arr[32];
+            int n_l_keep = 0, n_r_keep = 0;
+            for (int i = 0; i < l_ndim; i++) {
+                if (std::find(s.axes_l.begin(), s.axes_l.end(), i) == s.axes_l.end())
+                    l_keep_arr[n_l_keep++] = i;
+            }
+            for (int i = 0; i < r_ndim; i++) {
+                if (std::find(s.axes_r.begin(), s.axes_r.end(), i) == s.axes_r.end())
+                    r_keep_arr[n_r_keep++] = i;
+            }
+
+            npy_intp M = 1, K = 1, N = 1;
+            for (int i = 0; i < n_l_keep; i++) M *= a_sh[l_keep_arr[i]];
+            for (int i = 0; i < n_con; i++) K *= a_sh[s.axes_l[i]];
+            for (int i = 0; i < n_r_keep; i++) N *= b_sh[r_keep_arr[i]];
+            int K_int = (int)K;
+            out_ndim = n_l_keep + n_r_keep;
+
+            // --- Zero-copy fast path: use BLAS transA/transB to avoid transpose+copy ---
+            // Sort axes_l and axes_r together (maintaining correspondence).
+            // If sorted contract axes form a contiguous prefix or suffix of the
+            // C-contiguous array, we can use BLAS trans flags directly — no copy needed.
+            auto is_sorted_block = [](const std::vector<int>& v) -> bool {
+                if (v.empty()) return true;
+                for (size_t i = 1; i < v.size(); i++)
+                    if (v[i] != v[0] + (int)i) return false;
+                return true;
+            };
+
+            std::vector<int> sort_idx(n_con);
+            std::iota(sort_idx.begin(), sort_idx.end(), 0);
+            std::sort(sort_idx.begin(), sort_idx.end(),
+                [&](int a, int b) { return s.axes_l[a] < s.axes_l[b]; });
+            std::vector<int> sorted_al(n_con), sorted_ar(n_con);
+            for (int i = 0; i < n_con; i++) {
+                sorted_al[i] = s.axes_l[sort_idx[i]];
+                sorted_ar[i] = s.axes_r[sort_idx[i]];
+            }
+
+            // For A: suffix → (M,K) NoTrans,lda=K; prefix → (K,M) Trans,lda=M
+            cd* a_data;
+            int lda_a;
+            int trans_a;
+            PyArrayObject* a_extra = nullptr;
+
+            bool a_suffix = !sorted_al.empty() && sorted_al.back() == l_ndim - 1 && is_sorted_block(sorted_al);
+            bool a_prefix = !sorted_al.empty() && sorted_al[0] == 0 && is_sorted_block(sorted_al);
+
+            if (a_suffix) {
+                // Contract axes are last → A is naturally (M, K)
+                trans_a = CBLAS_NO_TRANS; lda_a = K_int;
+                a_data = (cd*)PyArray_DATA(a_pyarr);
+            } else if (a_prefix) {
+                // Contract axes are first → A is naturally (K, M), use trans
+                trans_a = CBLAS_TRANS; lda_a = (int)M;
+                a_data = (cd*)PyArray_DATA(a_pyarr);
+            } else {
+                // Fallback: transpose + contiguous copy
+                npy_intp a_perm[32];
+                for (int i = 0; i < n_l_keep; i++) a_perm[i] = l_keep_arr[i];
+                for (int i = 0; i < n_con; i++) a_perm[n_l_keep + i] = s.axes_l[i];
+                PyArray_Dims a_perm_dims{a_perm, l_ndim};
+                PyArrayObject* a_trans = (PyArrayObject*)PyArray_Transpose(a_pyarr, &a_perm_dims);
+                if (!a_trans) { Py_DECREF(a_pyarr); Py_DECREF(b_pyarr); throw py::error_already_set(); }
+                a_extra = (PyArrayObject*)PyArray_ContiguousFromAny((PyObject*)a_trans, NPY_COMPLEX128, 0, 0);
+                Py_DECREF(a_trans);
+                if (!a_extra) { Py_DECREF(a_pyarr); Py_DECREF(b_pyarr); throw py::error_already_set(); }
+                trans_a = CBLAS_NO_TRANS; lda_a = K_int;
+                a_data = (cd*)PyArray_DATA(a_extra);
+            }
+
+            // For B: prefix → (K,N) NoTrans,lda=N; suffix → (N,K) Trans,lda=K
+            cd* b_data;
+            int ldb_b;
+            int trans_b;
+            PyArrayObject* b_extra = nullptr;
+
+            bool b_prefix = !sorted_ar.empty() && sorted_ar[0] == 0 && is_sorted_block(sorted_ar);
+            bool b_suffix = !sorted_ar.empty() && sorted_ar.back() == r_ndim - 1 && is_sorted_block(sorted_ar);
+
+            if (b_prefix) {
+                // Contract axes are first → B is naturally (K, N)
+                trans_b = CBLAS_NO_TRANS; ldb_b = (int)N;
+                b_data = (cd*)PyArray_DATA(b_pyarr);
+            } else if (b_suffix) {
+                // Contract axes are last → B is naturally (N, K), use trans
+                trans_b = CBLAS_TRANS; ldb_b = K_int;
+                b_data = (cd*)PyArray_DATA(b_pyarr);
+            } else {
+                // Fallback: transpose + contiguous copy
+                npy_intp b_perm[32];
+                for (int i = 0; i < n_con; i++) b_perm[i] = s.axes_r[i];
+                for (int i = 0; i < n_r_keep; i++) b_perm[n_con + i] = r_keep_arr[i];
+                PyArray_Dims b_perm_dims{b_perm, r_ndim};
+                PyArrayObject* b_trans = (PyArrayObject*)PyArray_Transpose(b_pyarr, &b_perm_dims);
+                if (!b_trans) { Py_DECREF(a_extra); Py_DECREF(a_pyarr); Py_DECREF(b_pyarr); throw py::error_already_set(); }
+                b_extra = (PyArrayObject*)PyArray_ContiguousFromAny((PyObject*)b_trans, NPY_COMPLEX128, 0, 0);
+                Py_DECREF(b_trans);
+                if (!b_extra) { Py_DECREF(a_extra); Py_DECREF(a_pyarr); Py_DECREF(b_pyarr); throw py::error_already_set(); }
+                trans_b = CBLAS_NO_TRANS; ldb_b = (int)N;
+                b_data = (cd*)PyArray_DATA(b_extra);
+            }
+
+            // --- cblas_zgemm: C = op(A) * op(B) ---
+            PyArrayObject* c_arr;
+            if (M == 0 || K == 0 || N == 0) {
+                npy_intp out_dims[32];
+                for (int i = 0; i < n_l_keep; i++) out_dims[i] = a_sh[l_keep_arr[i]];
+                for (int i = 0; i < n_r_keep; i++) out_dims[n_l_keep + i] = b_sh[r_keep_arr[i]];
+                npy_intp out_size = 1;
+                for (int i = 0; i < out_ndim; i++) out_size *= out_dims[i];
+                c_arr = (PyArrayObject*)PyArray_SimpleNew(out_ndim, out_dims, NPY_COMPLEX128);
+                std::memset(PyArray_DATA(c_arr), 0, out_size * sizeof(cd));
+            } else {
+                npy_intp out2d[2] = {M, N};
+                c_arr = (PyArrayObject*)PyArray_SimpleNew(2, out2d, NPY_COMPLEX128);
+                cd* c_data = (cd*)PyArray_DATA(c_arr);
+
+                cd alpha_v{1.0, 0.0};
+                cd beta_v{0.0, 0.0};
+                cblas_zgemm(CBLAS_ROW_MAJOR, trans_a, trans_b,
+                            (int)M, (int)N, K_int, &alpha_v,
+                            a_data, lda_a, b_data, ldb_b,
+                            &beta_v, c_data, (int)N);
+            }
+
+            // Cleanup
+            if (a_extra) Py_DECREF(a_extra);
+            if (b_extra) Py_DECREF(b_extra);
+            Py_DECREF(a_pyarr);
+            Py_DECREF(b_pyarr);
+
+            // --- Reshape C from 2D to multi-dimensional ---
+            npy_intp out_dims[32];
+            for (int i = 0; i < n_l_keep; i++) out_dims[i] = a_sh[l_keep_arr[i]];
+            for (int i = 0; i < n_r_keep; i++) out_dims[n_l_keep + i] = b_sh[r_keep_arr[i]];
+
+            if (out_ndim == 0) {
+                // Scalar result - c_arr is already 0-d from above or needs handling
+                PyArrayObject* scalar_arr = (PyArrayObject*)PyArray_SimpleNew(0, nullptr, NPY_COMPLEX128);
+                if (M > 0 && K > 0 && N > 0)
+                    *((cd*)PyArray_DATA(scalar_arr)) = *((cd*)PyArray_DATA(c_arr));
+                Py_DECREF(c_arr);
+                temps[s.pi] = py::reinterpret_steal<py::object>((PyObject*)scalar_arr);
+            } else {
+                // Reshape from (M, N) 2D to (l_keep..., r_keep...) multi-D
+                PyArray_Dims out_shape{out_dims, out_ndim};
+                PyArrayObject* c_reshaped = (PyArrayObject*)PyArray_Newshape(c_arr, &out_shape, NPY_CORDER);
+                Py_DECREF(c_arr);
+                if (!c_reshaped) throw py::error_already_set();
+
+                // Apply permutation if present
+                if (!s.perm.empty()) {
+                    npy_intp perm[32];
+                    for (size_t i = 0; i < s.perm.size(); i++) perm[i] = s.perm[i];
+                    PyArray_Dims perm_dims{perm, (int)s.perm.size()};
+                    PyArrayObject* c_perm = (PyArrayObject*)PyArray_Transpose(c_reshaped, &perm_dims);
+                    Py_DECREF(c_reshaped);
+                    if (!c_perm) throw py::error_already_set();
+                    temps[s.pi] = py::reinterpret_steal<py::object>((PyObject*)c_perm);
+                } else {
+                    temps[s.pi] = py::reinterpret_steal<py::object>((PyObject*)c_reshaped);
+                }
+            }
+
+            } catch (...) {
+                // C++ tensordot path failed (e.g. "repeated axis in transpose").
+                // Fallback to np.tensordot which handles edge cases correctly.
+                PyErr_Clear();
+                py::object np_mod = py::module_::import("numpy");
+                py::object np_tensordot = np_mod.attr("tensordot");
+                py::tuple axes = py::make_tuple(
+                    py::cast(s.axes_l), py::cast(s.axes_r));
+                py::object result = np_tensordot(a_arr, b_arr, axes);
+                if (!s.perm.empty()) {
+                    py::object np_transpose = np_mod.attr("transpose");
+                    result = np_transpose(result, py::cast(s.perm));
+                }
+                temps[s.pi] = std::move(result);
+            }
+        }
+
+        return std::move(temps[steps.back().pi]);
+    }, py::arg("arrays"), py::arg("plan"),
+    "Execute SSA contraction plan via numpy C API transpose + cblas_zgemm");
+
+    // ── execute_ssa_native: pure C++ intermediates (no per-step numpy calls) ──
+    // All intermediate tensors stored as raw C buffers (std::vector<cd>).
+    // Only numpy interaction at input (extract data*) and output (wrap result).
+
+    m.def("execute_ssa_native", [](
+        const std::vector<py::object>& arrays,
+        const std::vector<py::object>& plan
+    ) -> py::object {
+        using cd = std::complex<double>;
+        const cd alpha{1.0, 0.0};
+        const cd beta{0.0, 0.0};
+
+        // ── RawTensor: holds data in raw C buffer ──
+        struct RawTensor {
+            cd* data = nullptr;
+            std::vector<npy_intp> shape;
+            int ndim = 0;
+            std::vector<cd> owned;  // if non-empty, data = owned.data()
+
+            npy_intp total() const {
+                npy_intp s = 1;
+                for (int i = 0; i < ndim; i++) s *= shape[i];
+                return s;
+            }
+        };
+
+        // ── Simple allocator: always fresh, no pool ──
+        struct NoPool {
+            void release(RawTensor& t) {
+                std::vector<cd>().swap(t.owned);  // guaranteed release
+                t.data = nullptr;
+                t.shape.clear();
+                t.ndim = 0;
+            }
+ };
+
+        // ── Generic transpose for raw buffers ──
+        auto transpose_raw = [](const cd* src, const npy_intp* src_shape, int src_ndim,
+                                const npy_intp* perm, int perm_ndim, cd* dst) {
+            // Compute source strides (row-major)
+            npy_intp src_strides[32];
+            src_strides[src_ndim - 1] = 1;
+            for (int i = src_ndim - 2; i >= 0; i--)
+                src_strides[i] = src_strides[i + 1] * src_shape[i + 1];
+
+            // Destination shape and strides
+            npy_intp dst_shape[32];
+            for (int i = 0; i < perm_ndim; i++) dst_shape[i] = src_shape[perm[i]];
+            npy_intp dst_strides[32];
+            dst_strides[perm_ndim - 1] = 1;
+            for (int i = perm_ndim - 2; i >= 0; i--)
+                dst_strides[i] = dst_strides[i + 1] * dst_shape[i + 1];
+
+            npy_intp total = 1;
+            for (int i = 0; i < src_ndim; i++) total *= src_shape[i];
+
+            // Decode flat index → multi-index → permute → encode
+            for (npy_intp flat = 0; flat < total; flat++) {
+                npy_intp rem = flat;
+                npy_intp src_idx[32];
+                for (int i = 0; i < src_ndim; i++) {
+                    src_idx[i] = rem / src_strides[i];
+                    rem %= src_strides[i];
+                }
+                npy_intp dst_flat = 0;
+                for (int i = 0; i < perm_ndim; i++)
+                    dst_flat += src_idx[(int)perm[i]] * dst_strides[i];
+                dst[dst_flat] = src[flat];
+            }
+        };
+
+        // ── Phase 0: Parse plan ──
+        struct Step {
+            int pi, li, ri;
+            std::vector<int> axes_l, axes_r, perm;
+            bool is_tensordot;
+            std::string einsum_eq;
+            py::object step3;  // for einsum fallback
+        };
+        std::vector<Step> steps;
+        int max_idx = (int)arrays.size() - 1;
+        steps.reserve(plan.size());
+        for (const auto& step_obj : plan) {
+            py::tuple step = py::cast<py::tuple>(step_obj);
+            Step s;
+            s.pi = py::cast<int>(step[0]);
+            s.li = py::cast<int>(step[1]);
+            s.ri = py::cast<int>(step[2]);
+            max_idx = std::max({max_idx, s.pi, s.li, s.ri});
+            s.step3 = step[3];
+
+            // Try to parse as tensordot
+            try {
+                py::tuple axes_sub = py::cast<py::tuple>(step[3]);
+                py::tuple al = py::cast<py::tuple>(axes_sub[0]);
+                py::tuple ar = py::cast<py::tuple>(axes_sub[1]);
+                s.axes_l.reserve(al.size());
+                s.axes_r.reserve(ar.size());
+                for (int i = 0; i < (int)al.size(); i++)
+                    s.axes_l.push_back(py::cast<int>(al[i]));
+                for (int i = 0; i < (int)ar.size(); i++)
+                    s.axes_r.push_back(py::cast<int>(ar[i]));
+                s.is_tensordot = true;
+            } catch (...) {
+                s.is_tensordot = false;
+                try {
+                    py::tuple arg_tuple = py::cast<py::tuple>(step[3]);
+                    s.einsum_eq = py::cast<std::string>(arg_tuple[0]);
+                } catch (...) {}
+            }
+
+            py::tuple pt = py::cast<py::tuple>(step[4]);
+            s.perm.reserve(pt.size());
+            for (int i = 0; i < (int)pt.size(); i++)
+                s.perm.push_back(py::cast<int>(pt[i]));
+            steps.push_back(std::move(s));
+        }
+
+        // ── Phase 1: Extract raw data from input numpy arrays ──
+        std::vector<RawTensor> temps(max_idx + 1);
+        NoPool pool;
+
+        // Store numpy array refs for input arrays (prevent GC during execution)
+        std::vector<py::object> input_refs(arrays.size());
+        for (int i = 0; i < (int)arrays.size(); i++) {
+            PyArrayObject* arr = (PyArrayObject*)PyArray_FROM_OTF(
+                arrays[i].ptr(), NPY_COMPLEX128, NPY_ARRAY_IN_ARRAY);
+            if (!arr) throw py::error_already_set();
+            temps[i].data = (cd*)PyArray_DATA(arr);
+            temps[i].ndim = PyArray_NDIM(arr);
+            npy_intp* dims = PyArray_DIMS(arr);
+            temps[i].shape.assign(dims, dims + PyArray_NDIM(arr));
+            input_refs[i] = py::reinterpret_borrow<py::object>((PyObject*)arr);
+        }
+
+        // ── Helper: convert RawTensor to numpy (for einsum fallback) ──
+        auto raw_to_numpy = [](RawTensor& t) -> py::object {
+            if (t.ndim == 0) {
+                py::array_t<cd> scalar;
+                *static_cast<cd*>(scalar.request().ptr) = t.data[0];
+                return std::move(scalar);
+            }
+            npy_intp* dims = t.shape.data();
+            PyArrayObject* arr = (PyArrayObject*)PyArray_SimpleNew(
+                t.ndim, dims, NPY_COMPLEX128);
+            if (!arr) throw py::error_already_set();
+            std::memcpy(PyArray_DATA(arr), t.data, t.total() * sizeof(cd));
+            return py::reinterpret_steal<py::object>((PyObject*)arr);
+        };
+
+        // ── Helper: convert numpy to RawTensor ──
+        auto numpy_to_raw = [](py::object np_arr) -> RawTensor {
+            PyArrayObject* arr = (PyArrayObject*)PyArray_FROM_OTF(
+                np_arr.ptr(), NPY_COMPLEX128, NPY_ARRAY_IN_ARRAY);
+            if (!arr) throw py::error_already_set();
+            RawTensor t;
+            t.ndim = PyArray_NDIM(arr);
+            npy_intp* dims = PyArray_DIMS(arr);
+            t.shape.assign(dims, dims + PyArray_NDIM(arr));
+            npy_intp sz = t.total();
+            t.owned.resize(sz);
+            std::memcpy(t.owned.data(), PyArray_DATA(arr), sz * sizeof(cd));
+            t.data = t.owned.data();
+            Py_DECREF(arr);
+            return t;
+        };
+
+        // ── Helper: check if axes form sorted contiguous block ──
+        auto is_sorted_block = [](const std::vector<int>& v) -> bool {
+            if (v.empty()) return true;
+            for (size_t i = 1; i < v.size(); i++)
+                if (v[i] != v[0] + (int)i) return false;
+            return true;
+        };
+
+        // ── Phase 2: SSA contraction loop ──
+        for (size_t step_i = 0; step_i < steps.size(); step_i++) {
+            const auto& s = steps[step_i];
+            // Single-operand step (ri == -1)
+            if (s.ri == -1) {
+                if (!s.einsum_eq.empty()) {
+                    py::object src_np = raw_to_numpy(temps[s.li]);
+                    py::object np_einsum = py::module_::import("numpy").attr("einsum");
+                    py::object result = np_einsum(s.einsum_eq, src_np);
+                    pool.release(temps[s.li]);
+                    temps[s.pi] = numpy_to_raw(std::move(result));
+                }
+                continue;
+            }
+
+            // Check einsum vs tensordot
+            if (!s.is_tensordot) {
+                py::object a_np = raw_to_numpy(temps[s.li]);
+                py::object b_np = raw_to_numpy(temps[s.ri]);
+                py::object np_einsum = py::module_::import("numpy").attr("einsum");
+                py::object result = np_einsum(s.einsum_eq, a_np, b_np);
+                pool.release(temps[s.li]);
+                pool.release(temps[s.ri]);
+                temps[s.pi] = numpy_to_raw(std::move(result));
+                continue;
+            }
+
+            int l_ndim = temps[s.li].ndim;
+            int r_ndim = temps[s.ri].ndim;
+            npy_intp* a_sh = temps[s.li].shape.data();
+            npy_intp* b_sh = temps[s.ri].shape.data();
+            int n_con = (int)s.axes_l.size();
+
+            // Compute keep dims
+            int l_keep_arr[32], r_keep_arr[32];
+            int n_l_keep = 0, n_r_keep = 0;
+            for (int i = 0; i < l_ndim; i++) {
+                bool found = false;
+                for (int j = 0; j < n_con; j++)
+                    if (s.axes_l[j] == i) { found = true; break; }
+                if (!found) l_keep_arr[n_l_keep++] = i;
+            }
+            for (int i = 0; i < r_ndim; i++) {
+                bool found = false;
+                for (int j = 0; j < n_con; j++)
+                    if (s.axes_r[j] == i) { found = true; break; }
+                if (!found) r_keep_arr[n_r_keep++] = i;
+            }
+
+            npy_intp M = 1, K = 1, N = 1;
+            for (int i = 0; i < n_l_keep; i++) M *= a_sh[l_keep_arr[i]];
+            for (int i = 0; i < n_con; i++) K *= a_sh[s.axes_l[i]];
+            for (int i = 0; i < n_r_keep; i++) N *= b_sh[r_keep_arr[i]];
+            int K_int = (int)K;
+            int out_ndim = n_l_keep + n_r_keep;
+
+            // Sort axes together
+            std::vector<int> sort_idx(n_con);
+            std::iota(sort_idx.begin(), sort_idx.end(), 0);
+            std::sort(sort_idx.begin(), sort_idx.end(),
+                [&](int a, int b) { return s.axes_l[a] < s.axes_l[b]; });
+            std::vector<int> sorted_al(n_con), sorted_ar(n_con);
+            for (int i = 0; i < n_con; i++) {
+                sorted_al[i] = s.axes_l[sort_idx[i]];
+                sorted_ar[i] = s.axes_r[sort_idx[i]];
+            }
+
+            // Zero-copy fast path checks
+            cd* a_data_ptr;
+            int lda_a;
+            int trans_a;
+            std::vector<cd> a_buf;
+            py::object a_extra_py, b_extra_py;  // guard numpy refs for fallback path
+
+            bool a_suffix = !sorted_al.empty() && sorted_al.back() == l_ndim - 1 && is_sorted_block(sorted_al);
+            bool a_prefix = !sorted_al.empty() && sorted_al[0] == 0 && is_sorted_block(sorted_al);
+
+            if (a_suffix) {
+                trans_a = CBLAS_NO_TRANS; lda_a = K_int;
+                a_data_ptr = temps[s.li].data;
+            } else if (a_prefix) {
+                trans_a = CBLAS_TRANS; lda_a = (int)M;
+                a_data_ptr = temps[s.li].data;
+            } else {
+                // Fallback: wrap raw data in numpy (zero-copy), transpose, contiguous copy
+                PyArrayObject* a_pyarr = (PyArrayObject*)PyArray_SimpleNewFromData(
+                    temps[s.li].ndim, temps[s.li].shape.data(), NPY_COMPLEX128, temps[s.li].data);
+                npy_intp a_perm[32];
+                for (int i = 0; i < n_l_keep; i++) a_perm[i] = l_keep_arr[i];
+                for (int i = 0; i < n_con; i++) a_perm[n_l_keep + i] = s.axes_l[i];
+                PyArray_Dims a_perm_dims{a_perm, l_ndim};
+                PyArrayObject* a_trans = (PyArrayObject*)PyArray_Transpose(a_pyarr, &a_perm_dims);
+                PyArrayObject* a_cont = (PyArrayObject*)PyArray_FROM_OTF(
+                    (PyObject*)a_trans, NPY_COMPLEX128, NPY_ARRAY_IN_ARRAY);
+                trans_a = CBLAS_NO_TRANS; lda_a = K_int;
+                a_data_ptr = (cd*)PyArray_DATA(a_cont);
+                Py_DECREF(a_trans);
+                Py_DECREF(a_pyarr);
+                // Keep a_cont alive until after GEMM — stored in a_pyobj_guard
+                a_extra_py = py::reinterpret_borrow<py::object>((PyObject*)a_cont);
+            }
+
+            cd* b_data_ptr;
+            int ldb_b;
+            int trans_b;
+            std::vector<cd> b_buf;
+
+            bool b_prefix = !sorted_ar.empty() && sorted_ar[0] == 0 && is_sorted_block(sorted_ar);
+            bool b_suffix = !sorted_ar.empty() && sorted_ar.back() == r_ndim - 1 && is_sorted_block(sorted_ar);
+
+            if (b_prefix) {
+                trans_b = CBLAS_NO_TRANS; ldb_b = (int)N;
+                b_data_ptr = temps[s.ri].data;
+            } else if (b_suffix) {
+                trans_b = CBLAS_TRANS; ldb_b = K_int;
+                b_data_ptr = temps[s.ri].data;
+            } else {
+                PyArrayObject* b_pyarr = (PyArrayObject*)PyArray_SimpleNewFromData(
+                    temps[s.ri].ndim, temps[s.ri].shape.data(), NPY_COMPLEX128, temps[s.ri].data);
+                npy_intp b_perm[32];
+                for (int i = 0; i < n_con; i++) b_perm[i] = s.axes_r[i];
+                for (int i = 0; i < n_r_keep; i++) b_perm[n_con + i] = r_keep_arr[i];
+                PyArray_Dims b_perm_dims{b_perm, r_ndim};
+                PyArrayObject* b_trans = (PyArrayObject*)PyArray_Transpose(b_pyarr, &b_perm_dims);
+                PyArrayObject* b_cont = (PyArrayObject*)PyArray_FROM_OTF(
+                    (PyObject*)b_trans, NPY_COMPLEX128, NPY_ARRAY_IN_ARRAY);
+                trans_b = CBLAS_NO_TRANS; ldb_b = (int)N;
+                b_data_ptr = (cd*)PyArray_DATA(b_cont);
+                Py_DECREF(b_trans);
+                Py_DECREF(b_pyarr);
+                b_extra_py = py::reinterpret_borrow<py::object>((PyObject*)b_cont);
+            }
+
+            // Allocate output buffer (local, NOT through pool)
+            npy_intp out_size = (M > 0 && K > 0 && N > 0) ? M * N : 0;
+            std::vector<cd> out_buf(std::max<npy_intp>(out_size, 1));
+            cd* c_data = out_buf.data();
+
+            // GEMM
+            if (M > 0 && K > 0 && N > 0) {
+                scipy_cblas_zgemm(CBLAS_ROW_MAJOR, trans_a, trans_b,
+                    (int)M, (int)N, K_int, &alpha,
+                    a_data_ptr, lda_a, b_data_ptr, ldb_b,
+                    &beta, c_data, (int)N);
+            } else {
+                std::memset(c_data, 0, out_buf.size() * sizeof(cd));
+            }
+
+            // Release numpy refs from fallback path (after GEMM to keep data alive)
+            a_extra_py = py::none();
+            b_extra_py = py::none();
+
+            // Compute output shape
+            npy_intp out_dims[32];
+            for (int i = 0; i < n_l_keep; i++) out_dims[i] = a_sh[l_keep_arr[i]];
+            for (int i = 0; i < n_r_keep; i++) out_dims[n_l_keep + i] = b_sh[r_keep_arr[i]];
+
+            // Move result into temps (local buffer → owned by temps[s.pi])
+            if (!s.perm.empty()) {
+                // Use numpy transpose for output permutation (C-optimized)
+                npy_intp shape2d[2] = {M, N};
+                PyArrayObject* c_arr = (PyArrayObject*)PyArray_SimpleNew(2, shape2d, NPY_COMPLEX128);
+                std::memcpy(PyArray_DATA(c_arr), c_data, (size_t)(M * N) * sizeof(cd));
+                PyArray_Dims out_shape{out_dims, out_ndim};
+                PyArrayObject* c_reshaped = (PyArrayObject*)PyArray_Newshape(c_arr, &out_shape, NPY_CORDER);
+                Py_DECREF(c_arr);
+                std::vector<npy_intp> perm_npy(s.perm.begin(), s.perm.end());
+                PyArray_Dims perm_dims{perm_npy.data(), (int)perm_npy.size()};
+                PyArrayObject* c_perm = (PyArrayObject*)PyArray_Transpose(c_reshaped, &perm_dims);
+                Py_DECREF(c_reshaped);
+                PyArrayObject* c_cont = (PyArrayObject*)PyArray_FROM_OTF(
+                    (PyObject*)c_perm, NPY_COMPLEX128, NPY_ARRAY_IN_ARRAY);
+                Py_DECREF(c_perm);
+                npy_intp perm_sz = out_size;
+                temps[s.pi].owned.resize(perm_sz);
+                std::memcpy(temps[s.pi].owned.data(), PyArray_DATA(c_cont), perm_sz * sizeof(cd));
+                temps[s.pi].data = temps[s.pi].owned.data();
+                temps[s.pi].ndim = PyArray_NDIM(c_cont);
+                npy_intp* pdims = PyArray_DIMS(c_cont);
+                temps[s.pi].shape.assign(pdims, pdims + PyArray_NDIM(c_cont));
+                Py_DECREF(c_cont);
+            } else {
+                temps[s.pi].owned = std::move(out_buf);
+                temps[s.pi].data = temps[s.pi].owned.data();
+                temps[s.pi].shape.assign(out_dims, out_dims + out_ndim);
+            }
+            temps[s.pi].ndim = out_ndim;
+
+            // Release consumed inputs
+            pool.release(temps[s.li]);
+            pool.release(temps[s.ri]);
+        }
+
+        // ── Phase 3: Convert final result to numpy ──
+        RawTensor& final_t = temps[steps.back().pi];
+        npy_intp final_size = final_t.total();
+        py::object result;
+
+        if (final_t.ndim == 0) {
+            py::array_t<cd> scalar;
+            *static_cast<cd*>(scalar.request().ptr) = final_t.data[0];
+            result = std::move(scalar);
+        } else {
+            npy_intp* dims = final_t.shape.data();
+            PyArrayObject* arr = (PyArrayObject*)PyArray_SimpleNew(
+                final_t.ndim, dims, NPY_COMPLEX128);
+            if (!arr) throw py::error_already_set();
+            std::memcpy(PyArray_DATA(arr), final_t.data, final_size * sizeof(cd));
+            result = py::reinterpret_steal<py::object>((PyObject*)arr);
+        }
+
+        return result;
+
+    }, py::arg("arrays"), py::arg("plan"),
+    "Execute SSA contraction plan with pure C++ intermediates (no per-step numpy)");
 }
