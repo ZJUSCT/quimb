@@ -3852,6 +3852,24 @@ static std::vector<std::complex<double>> gate_matrix_from_spec(const GateSpec& s
                 {0.0, 0.0}, {0.0, 0.0}, {1.0, 0.0}, {0.0, 0.0},
                 {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}, {-1.0, 0.0},
             };
+        case 5: {  // RX
+            const double c = std::cos(0.5 * spec.param);
+            const double s = std::sin(0.5 * spec.param);
+            return {
+                {c, 0.0}, {0.0, -s},
+                {0.0, -s}, {c, 0.0},
+            };
+        }
+        case 6: {  // RZ
+            const std::complex<double> lo =
+                std::exp(std::complex<double>(0.0, -0.5 * spec.param));
+            const std::complex<double> hi =
+                std::exp(std::complex<double>(0.0, 0.5 * spec.param));
+            return {
+                lo, {0.0, 0.0},
+                {0.0, 0.0}, hi,
+            };
+        }
         default:
             throw std::runtime_error("Unsupported gate spec type.");
     }
@@ -4083,6 +4101,74 @@ static std::vector<std::complex<double>> complex_vector_from_py_array(py::array 
         total *= static_cast<std::size_t>(d);
     }
     return std::vector<std::complex<double>>(ptr, ptr + total);
+}
+
+static void mps_tensor_dims3(
+    const MPSTensor& T,
+    int global_site,
+    int n_sites,
+    std::size_t& left_dim,
+    std::size_t& phys_dim,
+    std::size_t& right_dim
+) {
+    const std::size_t ndim = T.shape.size();
+    if (ndim == 3) {
+        left_dim = static_cast<std::size_t>(T.shape[0]);
+        phys_dim = static_cast<std::size_t>(T.shape[1]);
+        right_dim = static_cast<std::size_t>(T.shape[2]);
+    } else if (ndim == 2) {
+        if (global_site == 0) {
+            left_dim = 1;
+            phys_dim = static_cast<std::size_t>(T.shape[0]);
+            right_dim = static_cast<std::size_t>(T.shape[1]);
+        } else if (global_site == n_sites - 1) {
+            left_dim = static_cast<std::size_t>(T.shape[0]);
+            phys_dim = static_cast<std::size_t>(T.shape[1]);
+            right_dim = 1;
+        } else {
+            left_dim = 1;
+            phys_dim = static_cast<std::size_t>(T.shape[0]);
+            right_dim = static_cast<std::size_t>(T.shape[1]);
+        }
+    } else if (ndim == 1) {
+        left_dim = 1;
+        phys_dim = static_cast<std::size_t>(T.shape[0]);
+        right_dim = 1;
+    } else {
+        throw std::runtime_error("Unsupported tensor rank for expectation.");
+    }
+    if (phys_dim != 2) {
+        throw std::runtime_error("MPS expectation expects physical dimension 2.");
+    }
+}
+
+static inline const cdouble& mps_tensor_at3(
+    const MPSTensor& T,
+    int global_site,
+    int n_sites,
+    std::size_t l,
+    std::size_t p,
+    std::size_t r
+) {
+    const std::size_t ndim = T.shape.size();
+    if (ndim == 3) {
+        const std::size_t phys = static_cast<std::size_t>(T.shape[1]);
+        const std::size_t right = static_cast<std::size_t>(T.shape[2]);
+        return T.data[(l * phys + p) * right + r];
+    }
+    if (ndim == 2) {
+        if (global_site == 0) {
+            const std::size_t right = static_cast<std::size_t>(T.shape[1]);
+            return T.data[p * right + r];
+        }
+        if (global_site == n_sites - 1) {
+            const std::size_t phys = static_cast<std::size_t>(T.shape[1]);
+            return T.data[l * phys + p];
+        }
+        const std::size_t right = static_cast<std::size_t>(T.shape[1]);
+        return T.data[p * right + r];
+    }
+    return T.data[p];
 }
 
 static void apply_single_gate_core(
@@ -4577,6 +4663,8 @@ class PersistentRoutingState {
 
 MPI_Comm comm_from_fortran(int comm_f);
 
+void check_mpi(int rc, const char *where);
+
 void send_mps_tensor(
     MPI_Comm comm,
     int dest,
@@ -4620,6 +4708,9 @@ class PersistentMPSExecutor {
         t_gate_specs_s_ = 0.0;
         t_packed_ops_s_ = 0.0;
         t_build_program_s_ = 0.0;
+        t_expectation_s_ = 0.0;
+        expectation_calls_ = 0;
+        expectation_terms_ = 0;
     }
 
     std::size_t num_sites() const {
@@ -5584,6 +5675,335 @@ class PersistentMPSExecutor {
         return max_bond;
     }
 
+    static std::size_t square_dim_from_size(std::size_t size) {
+        const auto dim = static_cast<std::size_t>(
+            std::llround(std::sqrt(static_cast<double>(size))));
+        if (dim * dim != size) {
+            throw std::runtime_error("Expectation environment is not square.");
+        }
+        return dim;
+    }
+
+    std::vector<cdouble> contract_site_transfer_matrix(
+        const MPSTensor& T,
+        const std::vector<cdouble>& env,
+        std::size_t env_dim,
+        int global_site,
+        int n_sites_total,
+        int op
+    ) const {
+        if (op < 0 || op > 3) {
+            throw std::runtime_error("Unsupported Pauli op type.");
+        }
+        std::size_t left_dim = 1, phys_dim = 2, right_dim = 1;
+        mps_tensor_dims3(T, global_site, n_sites_total, left_dim, phys_dim, right_dim);
+        if (env_dim != left_dim || env.size() != left_dim * left_dim) {
+            throw std::runtime_error("Expectation environment does not match MPS bond dimension.");
+        }
+
+        std::vector<cdouble> next(right_dim * right_dim, {0.0, 0.0});
+        for (std::size_t i = 0; i < right_dim; ++i) {
+            for (std::size_t j = 0; j < right_dim; ++j) {
+                cdouble acc = {0.0, 0.0};
+                for (std::size_t a = 0; a < left_dim; ++a) {
+                    for (std::size_t b = 0; b < left_dim; ++b) {
+                        const cdouble e = env[a * left_dim + b];
+                        if (e == cdouble(0.0, 0.0)) {
+                            continue;
+                        }
+                        const cdouble a0 = mps_tensor_at3(T, global_site, n_sites_total, a, 0, i);
+                        const cdouble a1 = mps_tensor_at3(T, global_site, n_sites_total, a, 1, i);
+                        const cdouble b0 = mps_tensor_at3(T, global_site, n_sites_total, b, 0, j);
+                        const cdouble b1 = mps_tensor_at3(T, global_site, n_sites_total, b, 1, j);
+                        if (op == 0) {
+                            acc += e * (std::conj(a0) * b0 + std::conj(a1) * b1);
+                        } else if (op == 1) {
+                            acc += e * (std::conj(a0) * b1 + std::conj(a1) * b0);
+                        } else if (op == 2) {
+                            acc += e * (cdouble(0.0, -1.0) * std::conj(a0) * b1
+                                + cdouble(0.0, 1.0) * std::conj(a1) * b0);
+                        } else {
+                            acc += e * (std::conj(a0) * b0 - std::conj(a1) * b1);
+                        }
+                    }
+                }
+                next[i * right_dim + j] = acc;
+            }
+        }
+        return next;
+    }
+
+    std::vector<cdouble> contract_site_suffix_matrix(
+        const MPSTensor& T,
+        const std::vector<cdouble>& right_env,
+        std::size_t right_env_dim,
+        int global_site,
+        int n_sites_total
+    ) const {
+        std::size_t left_dim = 1, phys_dim = 2, right_dim = 1;
+        mps_tensor_dims3(T, global_site, n_sites_total, left_dim, phys_dim, right_dim);
+        if (right_env_dim != right_dim || right_env.size() != right_dim * right_dim) {
+            throw std::runtime_error("Expectation suffix environment does not match MPS bond dimension.");
+        }
+
+        std::vector<cdouble> prev(left_dim * left_dim, {0.0, 0.0});
+        for (std::size_t a = 0; a < left_dim; ++a) {
+            for (std::size_t b = 0; b < left_dim; ++b) {
+                cdouble acc = {0.0, 0.0};
+                for (std::size_t i = 0; i < right_dim; ++i) {
+                    for (std::size_t j = 0; j < right_dim; ++j) {
+                        const cdouble r = right_env[i * right_dim + j];
+                        if (r == cdouble(0.0, 0.0)) {
+                            continue;
+                        }
+                        const cdouble a0 = mps_tensor_at3(T, global_site, n_sites_total, a, 0, i);
+                        const cdouble a1 = mps_tensor_at3(T, global_site, n_sites_total, a, 1, i);
+                        const cdouble b0 = mps_tensor_at3(T, global_site, n_sites_total, b, 0, j);
+                        const cdouble b1 = mps_tensor_at3(T, global_site, n_sites_total, b, 1, j);
+                        acc += (std::conj(a0) * b0 + std::conj(a1) * b1) * r;
+                    }
+                }
+                prev[a * left_dim + b] = acc;
+            }
+        }
+        return prev;
+    }
+
+    cdouble contract_site_operator_scalar(
+        const MPSTensor& T,
+        const std::vector<cdouble>& left_env,
+        std::size_t left_env_dim,
+        const std::vector<cdouble>& right_env,
+        std::size_t right_env_dim,
+        int global_site,
+        int n_sites_total,
+        int op
+    ) const {
+        if (op < 0 || op > 3) {
+            throw std::runtime_error("Unsupported Pauli op type.");
+        }
+        std::size_t left_dim = 1, phys_dim = 2, right_dim = 1;
+        mps_tensor_dims3(T, global_site, n_sites_total, left_dim, phys_dim, right_dim);
+        if (
+            left_env_dim != left_dim ||
+            right_env_dim != right_dim ||
+            left_env.size() != left_dim * left_dim ||
+            right_env.size() != right_dim * right_dim
+        ) {
+            throw std::runtime_error("Expectation local environments do not match MPS bond dimensions.");
+        }
+
+        cdouble acc = {0.0, 0.0};
+        for (std::size_t a = 0; a < left_dim; ++a) {
+            for (std::size_t b = 0; b < left_dim; ++b) {
+                const cdouble l = left_env[a * left_dim + b];
+                if (l == cdouble(0.0, 0.0)) {
+                    continue;
+                }
+                for (std::size_t i = 0; i < right_dim; ++i) {
+                    for (std::size_t j = 0; j < right_dim; ++j) {
+                        const cdouble r = right_env[i * right_dim + j];
+                        if (r == cdouble(0.0, 0.0)) {
+                            continue;
+                        }
+                        const cdouble a0 = mps_tensor_at3(T, global_site, n_sites_total, a, 0, i);
+                        const cdouble a1 = mps_tensor_at3(T, global_site, n_sites_total, a, 1, i);
+                        const cdouble b0 = mps_tensor_at3(T, global_site, n_sites_total, b, 0, j);
+                        const cdouble b1 = mps_tensor_at3(T, global_site, n_sites_total, b, 1, j);
+                        if (op == 0) {
+                            acc += l * (std::conj(a0) * b0 + std::conj(a1) * b1) * r;
+                        } else if (op == 1) {
+                            acc += l * (std::conj(a0) * b1 + std::conj(a1) * b0) * r;
+                        } else if (op == 2) {
+                            acc += l * (
+                                cdouble(0.0, -1.0) * std::conj(a0) * b1
+                                + cdouble(0.0, 1.0) * std::conj(a1) * b0) * r;
+                        } else {
+                            acc += l * (std::conj(a0) * b0 - std::conj(a1) * b1) * r;
+                        }
+                    }
+                }
+            }
+        }
+        return acc;
+    }
+
+    std::vector<cdouble> contract_local_transfer_matrix(
+        const std::vector<int>& op_types,
+        const std::vector<int>& op_sites,
+        const std::vector<cdouble>& env_in,
+        std::size_t env_dim,
+        int global_start,
+        int n_sites_total
+    ) const {
+        std::vector<cdouble> env = env_in;
+        for (std::size_t local_idx = 0; local_idx < chain_.size(); ++local_idx) {
+            const int global_site = global_start + static_cast<int>(local_idx);
+            int op = 0;
+            for (std::size_t k = 0; k < op_sites.size(); ++k) {
+                if (op_sites[k] == global_site) {
+                    op = op_types[k];
+                    break;
+                }
+            }
+            env = contract_site_transfer_matrix(
+                chain_[local_idx], env, env_dim, global_site, n_sites_total, op);
+            env_dim = square_dim_from_size(env.size());
+        }
+        return env;
+    }
+
+    std::vector<cdouble> contract_local_suffix_matrix(
+        const std::vector<cdouble>& right_env_in,
+        std::size_t right_env_dim,
+        int global_start,
+        int n_sites_total
+    ) const {
+        std::vector<cdouble> env = right_env_in;
+        for (std::size_t local_idx = chain_.size(); local_idx-- > 0;) {
+            const int global_site = global_start + static_cast<int>(local_idx);
+            env = contract_site_suffix_matrix(
+                chain_[local_idx], env, right_env_dim, global_site, n_sites_total);
+            right_env_dim = square_dim_from_size(env.size());
+        }
+        return env;
+    }
+
+    double expectation_single_site_pauli_sum(
+        int comm_f,
+        int rank,
+        int global_start,
+        int n_sites_total,
+        const std::vector<int>& op_types,
+        const std::vector<int>& op_sites,
+        const std::vector<double>& coeffs,
+        int tag_seed
+    ) {
+        if (op_types.size() != op_sites.size() || op_types.size() != coeffs.size()) {
+            throw std::runtime_error("Expectation op arrays length mismatch.");
+        }
+        auto t0 = std::chrono::high_resolution_clock::now();
+        MPI_Comm comm = comm_from_fortran(comm_f);
+        int comm_rank = 0;
+        int size = 1;
+        check_mpi(MPI_Comm_rank(comm, &comm_rank), "MPI_Comm_rank");
+        check_mpi(MPI_Comm_size(comm, &size), "MPI_Comm_size");
+        double local_sum = 0.0;
+        double total_sum = 0.0;
+
+        {
+            py::gil_scoped_release release;
+            auto bcast_env = [&](std::vector<cdouble>& env, std::size_t& dim, int root, const char *where) {
+                int dim_i = static_cast<int>(dim);
+                check_mpi(MPI_Bcast(&dim_i, 1, MPI_INT, root, comm), where);
+                dim = static_cast<std::size_t>(dim_i);
+                env.resize(dim * dim);
+                if (env.size() > static_cast<std::size_t>(std::numeric_limits<int>::max() / 2)) {
+                    throw std::runtime_error("Expectation MPI payload too large.");
+                }
+                check_mpi(
+                    MPI_Bcast(
+                        reinterpret_cast<double*>(env.data()),
+                        static_cast<int>(2 * env.size()),
+                        MPI_DOUBLE,
+                        root,
+                        comm),
+                    where);
+            };
+
+            std::vector<cdouble> env = {{1.0, 0.0}};
+            std::size_t env_dim = 1;
+            std::vector<cdouble> rank_left_env;
+            std::size_t rank_left_dim = 0;
+            for (int r = 0; r < size; ++r) {
+                if (r == comm_rank) {
+                    rank_left_env = env;
+                    rank_left_dim = env_dim;
+                    env = contract_local_transfer_matrix({}, {}, env, env_dim, global_start, n_sites_total);
+                    env_dim = square_dim_from_size(env.size());
+                }
+                bcast_env(env, env_dim, r, "MPI_Bcast(expectation_forward)");
+            }
+            if (env.size() != 1) {
+                throw std::runtime_error("C++ expectation norm did not reduce to scalar.");
+            }
+            const cdouble norm = env[0];
+            if (std::abs(norm) == 0.0) {
+                throw std::runtime_error("cannot normalize C++ MPI MPS expectation");
+            }
+
+            env = {{1.0, 0.0}};
+            env_dim = 1;
+            std::vector<cdouble> rank_right_env;
+            std::size_t rank_right_dim = 0;
+            for (int r = size - 1; r >= 0; --r) {
+                if (r == comm_rank) {
+                    rank_right_env = env;
+                    rank_right_dim = env_dim;
+                    env = contract_local_suffix_matrix(env, env_dim, global_start, n_sites_total);
+                    env_dim = square_dim_from_size(env.size());
+                }
+                bcast_env(env, env_dim, r, "MPI_Bcast(expectation_backward)");
+            }
+
+            std::vector<std::vector<cdouble>> prefix_envs(chain_.size());
+            std::vector<std::size_t> prefix_dims(chain_.size(), 0);
+            env = rank_left_env;
+            env_dim = rank_left_dim;
+            for (std::size_t local_idx = 0; local_idx < chain_.size(); ++local_idx) {
+                const int global_site = global_start + static_cast<int>(local_idx);
+                prefix_envs[local_idx] = env;
+                prefix_dims[local_idx] = env_dim;
+                env = contract_site_transfer_matrix(
+                    chain_[local_idx], env, env_dim, global_site, n_sites_total, 0);
+                env_dim = square_dim_from_size(env.size());
+            }
+
+            std::vector<std::vector<cdouble>> suffix_envs(chain_.size());
+            std::vector<std::size_t> suffix_dims(chain_.size(), 0);
+            env = rank_right_env;
+            env_dim = rank_right_dim;
+            for (std::size_t local_idx = chain_.size(); local_idx-- > 0;) {
+                const int global_site = global_start + static_cast<int>(local_idx);
+                suffix_envs[local_idx] = env;
+                suffix_dims[local_idx] = env_dim;
+                env = contract_site_suffix_matrix(
+                    chain_[local_idx], env, env_dim, global_site, n_sites_total);
+                env_dim = square_dim_from_size(env.size());
+            }
+
+            for (std::size_t i = 0; i < op_types.size(); ++i) {
+                const int local_site = op_sites[i] - global_start;
+                if (local_site < 0 || local_site >= static_cast<int>(chain_.size())) {
+                    continue;
+                }
+                const auto idx = static_cast<std::size_t>(local_site);
+                const cdouble total = contract_site_operator_scalar(
+                    chain_[idx],
+                    prefix_envs[idx],
+                    prefix_dims[idx],
+                    suffix_envs[idx],
+                    suffix_dims[idx],
+                    op_sites[i],
+                    n_sites_total,
+                    op_types[i]);
+                local_sum += coeffs[i] * std::real(total / norm);
+            }
+
+            check_mpi(
+                MPI_Allreduce(&local_sum, &total_sum, 1, MPI_DOUBLE, MPI_SUM, comm),
+                "MPI_Allreduce(expectation_sum)");
+        }
+
+        t_expectation_s_ += std::chrono::duration<double>(
+            std::chrono::high_resolution_clock::now() - t0).count();
+        ++expectation_calls_;
+        expectation_terms_ += static_cast<long long>(op_types.size());
+        (void)rank;
+        (void)tag_seed;
+        return total_sum;
+    }
+
     py::dict stats() const {
         py::dict d;
         d["program_runs"] = program_runs_;
@@ -5608,6 +6028,9 @@ class PersistentMPSExecutor {
         d["time_packed_ops_s"] = t_packed_ops_s_;
         d["time_build_program_s"] = t_build_program_s_;
         d["time_compile_dynamic_s"] = t_compile_dynamic_s_;
+        d["time_expectation_s"] = t_expectation_s_;
+        d["expectation_calls"] = expectation_calls_;
+        d["expectation_terms"] = expectation_terms_;
         d["last_program_s"] = last_program_s_;
         d["max_tensor_size"] = static_cast<long long>(max_tensor_size_);
         d["num_sites"] = static_cast<long long>(chain_.size());
@@ -5641,7 +6064,10 @@ class PersistentMPSExecutor {
     double t_packed_ops_s_ = 0.0;
     double t_build_program_s_ = 0.0;
     double t_compile_dynamic_s_ = 0.0;
+    double t_expectation_s_ = 0.0;
     double last_program_s_ = 0.0;
+    long long expectation_calls_ = 0;
+    long long expectation_terms_ = 0;
 };
 
 // ---- Merged MPIMPS MPI helpers (formerly benchmarks/_mpimps_mpi_cxx) ----
@@ -8139,6 +8565,18 @@ PYBIND11_MODULE(_tensor_cxx, m) {
             py::arg("max_bond"),
             py::arg("renorm"),
             py::arg("tag_base")
+        )
+        .def(
+            "expectation_single_site_pauli_sum",
+            &PersistentMPSExecutor::expectation_single_site_pauli_sum,
+            py::arg("comm_f"),
+            py::arg("rank"),
+            py::arg("global_start"),
+            py::arg("n_sites_total"),
+            py::arg("op_types"),
+            py::arg("op_sites"),
+            py::arg("coeffs"),
+            py::arg("tag_seed")
         )
         .def("get_tensor", &PersistentMPSExecutor::get_tensor, py::arg("site"))
         .def("set_tensor", &PersistentMPSExecutor::set_tensor, py::arg("site"), py::arg("tensor"))
