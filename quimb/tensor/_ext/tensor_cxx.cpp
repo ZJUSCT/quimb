@@ -3691,6 +3691,14 @@ struct PersistentGateInfo {
     int type = 0;  // 0=single, 1=adjacent, 2=long_range, 3=swap
 };
 
+struct CompiledRouteOp {
+    int source = -1;
+    int i = 0;
+    int j = -1;
+    int reversed_axes = 0;
+    int kind = 0;  // 0=gate, 1=swap
+};
+
 static std::vector<std::vector<std::complex<double>>> extract_gate_matrices_py(
     py::list gate_matrices
 ) {
@@ -3721,6 +3729,44 @@ static std::vector<PersistentGateInfo> extract_gate_infos_py(
         infos[g].type = gate_types[g].cast<int>();
     }
     return infos;
+}
+
+static std::vector<CompiledRouteOp> extract_compiled_route_ops_py(py::list ops) {
+    const std::size_t n_ops = py::len(ops);
+    std::vector<CompiledRouteOp> out(n_ops);
+    for (std::size_t idx = 0; idx < n_ops; ++idx) {
+        auto t = ops[idx].cast<py::tuple>();
+        if (py::len(t) != 5) {
+            throw std::runtime_error("Compiled route op must be a 5-tuple.");
+        }
+        out[idx].source = py::cast<int>(t[0]);
+        out[idx].i = py::cast<int>(t[1]);
+        out[idx].j = py::cast<int>(t[2]);
+        out[idx].reversed_axes = py::cast<int>(t[3]);
+        out[idx].kind = py::cast<int>(t[4]);
+    }
+    return out;
+}
+
+static std::vector<std::complex<double>> reverse_two_qubit_gate_axes(
+    const std::vector<std::complex<double>>& gate
+) {
+    if (gate.size() != 16) {
+        throw std::runtime_error("Reversed two-qubit gate expects 16 elements.");
+    }
+    std::vector<std::complex<double>> out(16);
+    for (int a = 0; a < 2; ++a) {
+        for (int b = 0; b < 2; ++b) {
+            for (int c = 0; c < 2; ++c) {
+                for (int d = 0; d < 2; ++d) {
+                    const int dst = ((a * 2 + b) * 2 + c) * 2 + d;
+                    const int src = ((b * 2 + a) * 2 + d) * 2 + c;
+                    out[dst] = gate[static_cast<std::size_t>(src)];
+                }
+            }
+        }
+    }
+    return out;
 }
 
 static py::array_t<std::complex<double>> tensor_to_py_array(const MPSTensor& tensor) {
@@ -4158,6 +4204,23 @@ class PersistentRoutingState {
     double t_compile_s_ = 0.0;
 };
 
+MPI_Comm comm_from_fortran(int comm_f);
+
+void send_mps_tensor(
+    MPI_Comm comm,
+    int dest,
+    int tag_shape,
+    int tag_data,
+    const MPSTensor& tensor
+);
+
+MPSTensor recv_mps_tensor(
+    MPI_Comm comm,
+    int source,
+    int tag_shape,
+    int tag_data
+);
+
 class PersistentMPSExecutor {
   public:
     PersistentMPSExecutor() = default;
@@ -4197,6 +4260,85 @@ class PersistentMPSExecutor {
         t_extract_program_s_ +=
             std::chrono::duration<double>(
                 std::chrono::high_resolution_clock::now() - t0).count();
+    }
+
+    void load_compiled_route_program(py::list source_gate_matrices, py::list compiled_ops) {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        const auto source_gates = extract_gate_matrices_py(source_gate_matrices);
+        const auto ops = extract_compiled_route_ops_py(compiled_ops);
+
+        program_gates_.clear();
+        program_infos_.clear();
+        program_gates_.reserve(ops.size());
+        program_infos_.reserve(ops.size());
+
+        static const std::vector<std::complex<double>> swap_gate = {
+            {1.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0},
+            {0.0, 0.0}, {0.0, 0.0}, {1.0, 0.0}, {0.0, 0.0},
+            {0.0, 0.0}, {1.0, 0.0}, {0.0, 0.0}, {0.0, 0.0},
+            {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}, {1.0, 0.0},
+        };
+
+        for (const auto& op : ops) {
+            PersistentGateInfo info;
+            info.i = op.i;
+            info.j = op.j;
+            if (op.kind == 1) {
+                info.type = 3;
+                program_gates_.push_back(swap_gate);
+            } else {
+                if (op.source < 0 ||
+                    static_cast<std::size_t>(op.source) >= source_gates.size()) {
+                    throw std::runtime_error(
+                        "Compiled route op source index is out of range.");
+                }
+                if (op.j < 0) {
+                    info.type = 0;
+                    program_gates_.push_back(source_gates[static_cast<std::size_t>(op.source)]);
+                } else {
+                    info.type = 1;
+                    const auto& gate = source_gates[static_cast<std::size_t>(op.source)];
+                    if (op.reversed_axes) {
+                        program_gates_.push_back(reverse_two_qubit_gate_axes(gate));
+                    } else {
+                        program_gates_.push_back(gate);
+                    }
+                }
+            }
+            program_infos_.push_back(info);
+        }
+
+        t_extract_program_s_ +=
+            std::chrono::duration<double>(
+                std::chrono::high_resolution_clock::now() - t0).count();
+    }
+
+    void run_compiled_route_program(
+        py::list source_gate_matrices,
+        py::list compiled_ops,
+        int comm_f,
+        int rank,
+        py::list rank_starts,
+        py::list rank_ends,
+        int absorb,
+        double cutoff,
+        int cutoff_mode,
+        int max_bond,
+        int renorm,
+        int tag_seed
+    ) {
+        load_compiled_route_program(source_gate_matrices, compiled_ops);
+        run_mpi_segmented_program(
+            comm_f,
+            rank,
+            rank_starts,
+            rank_ends,
+            absorb,
+            cutoff,
+            cutoff_mode,
+            max_bond,
+            renorm,
+            tag_seed);
     }
 
     void apply_gates(
@@ -4922,7 +5064,6 @@ class PersistentMPSExecutor {
     double t_extract_program_s_ = 0.0;
     double last_program_s_ = 0.0;
 };
-
 
 // ---- Merged MPIMPS MPI helpers (formerly benchmarks/_mpimps_mpi_cxx) ----
 constexpr int kMaxNdim = 8;
@@ -7298,6 +7439,12 @@ PYBIND11_MODULE(_tensor_cxx, m) {
             py::arg("gate_types")
         )
         .def(
+            "load_compiled_route_program",
+            &PersistentMPSExecutor::load_compiled_route_program,
+            py::arg("source_gate_matrices"),
+            py::arg("compiled_ops")
+        )
+        .def(
             "run_program",
             &PersistentMPSExecutor::run_program,
             py::arg("absorb"),
@@ -7309,6 +7456,22 @@ PYBIND11_MODULE(_tensor_cxx, m) {
         .def(
             "run_mpi_segmented_program",
             &PersistentMPSExecutor::run_mpi_segmented_program,
+            py::arg("comm_f"),
+            py::arg("rank"),
+            py::arg("rank_starts"),
+            py::arg("rank_ends"),
+            py::arg("absorb"),
+            py::arg("cutoff"),
+            py::arg("cutoff_mode"),
+            py::arg("max_bond"),
+            py::arg("renorm"),
+            py::arg("tag_seed")
+        )
+        .def(
+            "run_compiled_route_program",
+            &PersistentMPSExecutor::run_compiled_route_program,
+            py::arg("source_gate_matrices"),
+            py::arg("compiled_ops"),
             py::arg("comm_f"),
             py::arg("rank"),
             py::arg("rank_starts"),
