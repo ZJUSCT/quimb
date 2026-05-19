@@ -924,6 +924,54 @@ class TensorNetwork1DFlat(TensorNetwork1D):
         if stop is None:
             stop = mps.L - 1
 
+        # Fast C++ path for standard OBC MPS without bra/create_bond
+        if (
+            not mps.cyclic
+            and bra is None
+            and not create_bond
+            and os.environ.get("QUIMB_USE_TENSOR_CXX") == "1"
+            and os.environ.get("QUIMB_USE_TENSOR_CXX_CANON") == "1"
+        ):
+            import numpy as np
+            from .._cxx import run_mps_left_canonicalize as _run_mps_left_canonicalize
+
+            def extract_chain():
+                chain = []
+                ndims = []
+                all_complex = True
+                for site in range(mps.L):
+                    T = mps[site]
+                    arr = np.ascontiguousarray(T.data)
+                    if arr.dtype != np.complex128:
+                        all_complex = False
+                    ndim = arr.ndim
+                    ndims.append(ndim)
+                    if ndim == 3:
+                        arr = np.ascontiguousarray(arr.transpose(0, 2, 1))
+                    elif ndim == 2 and site == 0:
+                        arr = np.ascontiguousarray(arr.transpose(1, 0))
+                    chain.append(arr)
+                return chain, ndims, all_complex
+
+            def write_back(result, site_ndims):
+                for site in range(mps.L):
+                    arr = np.asarray(result[site])
+                    ndim = site_ndims[site]
+                    if ndim == 3:
+                        arr = np.ascontiguousarray(arr.transpose(0, 2, 1))
+                    elif ndim == 2 and site == 0:
+                        arr = np.ascontiguousarray(arr.transpose(1, 0))
+                    mps[site].modify(data=arr)
+
+            tensor_chain, site_ndims, all_complex = extract_chain()
+            if all_complex:
+                result = _run_mps_left_canonicalize(
+                    tensor_chain, start, stop, normalize
+                )
+                if result is not None:
+                    write_back(result, site_ndims)
+                    return mps
+
         for i in range(start, stop):
             mps.left_canonize_site(i, bra=bra, create_bond=create_bond)
 
@@ -986,6 +1034,54 @@ class TensorNetwork1DFlat(TensorNetwork1D):
             start = mps.L - (0 if mps.cyclic else 1)
         if stop is None:
             stop = 0
+
+        # Fast C++ path for standard OBC MPS without bra/create_bond
+        if (
+            not mps.cyclic
+            and bra is None
+            and not create_bond
+            and os.environ.get("QUIMB_USE_TENSOR_CXX") == "1"
+            and os.environ.get("QUIMB_USE_TENSOR_CXX_CANON") == "1"
+        ):
+            import numpy as np
+            from .._cxx import run_mps_right_canonicalize as _run_mps_right_canonicalize
+
+            def extract_chain():
+                chain = []
+                ndims = []
+                all_complex = True
+                for site in range(mps.L):
+                    T = mps[site]
+                    arr = np.ascontiguousarray(T.data)
+                    if arr.dtype != np.complex128:
+                        all_complex = False
+                    ndim = arr.ndim
+                    ndims.append(ndim)
+                    if ndim == 3:
+                        arr = np.ascontiguousarray(arr.transpose(0, 2, 1))
+                    elif ndim == 2 and site == 0:
+                        arr = np.ascontiguousarray(arr.transpose(1, 0))
+                    chain.append(arr)
+                return chain, ndims, all_complex
+
+            def write_back(result, site_ndims):
+                for site in range(mps.L):
+                    arr = np.asarray(result[site])
+                    ndim = site_ndims[site]
+                    if ndim == 3:
+                        arr = np.ascontiguousarray(arr.transpose(0, 2, 1))
+                    elif ndim == 2 and site == 0:
+                        arr = np.ascontiguousarray(arr.transpose(1, 0))
+                    mps[site].modify(data=arr)
+
+            tensor_chain, site_ndims, all_complex = extract_chain()
+            if all_complex:
+                result = _run_mps_right_canonicalize(
+                    tensor_chain, start, stop, normalize
+                )
+                if result is not None:
+                    write_back(result, site_ndims)
+                    return mps
 
         for i in range(start, stop, -1):
             mps.right_canonize_site(i, bra=bra, create_bond=create_bond)
@@ -1092,6 +1188,54 @@ class TensorNetwork1DFlat(TensorNetwork1D):
             Whether to create new bonds between two tensors if none
             exists. If False, an error will be raised in such a case.
         """
+        # Fast C++ path for standard OBC MPS without bra/create_bond
+        if (
+            not self.cyclic
+            and bra is None
+            and not create_bond
+            and os.environ.get("QUIMB_USE_TENSOR_CXX") == "1"
+            and os.environ.get("QUIMB_USE_TENSOR_CXX_CANON") == "1"
+        ):
+            import numpy as np
+            from .._cxx import run_mps_shift_orthogonality_center as _run_mps_shift_orthogonality_center
+
+            def extract_chain():
+                chain = []
+                ndims = []
+                all_complex = True
+                for site in range(self.L):
+                    T = self[site]
+                    arr = np.ascontiguousarray(T.data)
+                    if arr.dtype != np.complex128:
+                        all_complex = False
+                    ndim = arr.ndim
+                    ndims.append(ndim)
+                    if ndim == 3:
+                        arr = np.ascontiguousarray(arr.transpose(0, 2, 1))
+                    elif ndim == 2 and site == 0:
+                        arr = np.ascontiguousarray(arr.transpose(1, 0))
+                    chain.append(arr)
+                return chain, ndims, all_complex
+
+            def write_back(result, site_ndims):
+                for site in range(self.L):
+                    arr = np.asarray(result[site])
+                    ndim = site_ndims[site]
+                    if ndim == 3:
+                        arr = np.ascontiguousarray(arr.transpose(0, 2, 1))
+                    elif ndim == 2 and site == 0:
+                        arr = np.ascontiguousarray(arr.transpose(1, 0))
+                    self[site].modify(data=arr)
+
+            tensor_chain, site_ndims, all_complex = extract_chain()
+            if all_complex:
+                result = _run_mps_shift_orthogonality_center(
+                    tensor_chain, current, new
+                )
+                if result is not None:
+                    write_back(result, site_ndims)
+                    return
+
         if new > current:
             for i in range(current, new):
                 self.left_canonize_site(i, bra=bra, create_bond=create_bond)
@@ -2660,6 +2804,8 @@ class MatrixProductState(TensorNetwork1DVector, TensorNetwork1DFlat):
             return mps
 
         set_default_compress_mode(compress_opts, self.cyclic)
+        if compress_opts.get("absorb", "auto") == "auto":
+            compress_opts["absorb"] = "right"
         mps.canonicalize_((i, j), info=info)
 
         # get site tensors and indices

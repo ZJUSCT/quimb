@@ -29,15 +29,36 @@ def _find_openblas():
         "numpy.libs/libscipy_openblas64_*.so",
         "numpy.libs/libscipy_openblas*.so",
     )
-    for pattern in patterns:
-        matches = sorted(SITE_PACKAGES.glob(pattern))
+    search_roots = [SITE_PACKAGES]
+    env_lib = os.environ.get("QUIMB_TENSOR_CXX_OPENBLAS_LIB")
+    if env_lib:
+        path = Path(env_lib)
+        if path.exists():
+            return path
+    for raw in os.environ.get("LD_LIBRARY_PATH", "").split(":"):
+        if raw:
+            search_roots.append(Path(raw))
+
+    seen = set()
+    for root in search_roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        for pattern in patterns:
+            matches = sorted(root.glob(pattern))
+            if matches:
+                return matches[0]
+        matches = sorted(root.glob("libscipy_openblas*.so")) + sorted(
+            root.glob("libopenblas*.so")
+        )
         if matches:
             return matches[0]
     raise RuntimeError("Could not locate scipy-openblas shared library.")
 
 
-# ---- Backend selection: MKL or OpenBLAS ----
-# Set environment variable BLAS_BACKEND=mkl to use Intel MKL.
+# ---- Backend selection: AOCL, MKL or OpenBLAS ----
+# Set environment variable BLAS_BACKEND=aocl to use AOCL BLIS/FLAME split,
+# or BLAS_BACKEND=mkl to use Intel MKL.
 # Requires MKL to be available on the system (detected via MKL_ROOT
 # or common spack/conda paths).
 def _find_mkl():
@@ -68,6 +89,19 @@ def _find_mkl():
 
 BLAS_BACKEND = os.environ.get("BLAS_BACKEND", "openblas").lower()
 
+if BLAS_BACKEND == "aocl":
+    aocl_root = Path(
+        os.environ.get("AOCL_ROOT", "/home/ckyasb/asc26/Parameter/aocl/5.2.0/gcc")
+    )
+    aocl_lib = Path(os.environ.get("AOCL_LIB_DIR", aocl_root / "lib_LP64"))
+    aocl_inc = Path(os.environ.get("AOCL_INCLUDE_DIR", aocl_root / "include_LP64"))
+    blis_lib = aocl_lib / "libblis-mt.so"
+    flame_lib = aocl_lib / "libflame.so"
+    utils_lib = aocl_lib / "libaoclutils.so"
+    missing = [p for p in (blis_lib, flame_lib, utils_lib) if not p.exists()]
+    if missing:
+        raise RuntimeError(f"BLAS_BACKEND=aocl missing libraries: {missing}")
+
 if BLAS_BACKEND == "mkl":
     mkl_lib, mkl_inc = _find_mkl()
     if mkl_lib is None:
@@ -76,7 +110,12 @@ if BLAS_BACKEND == "mkl":
     else:
         print(f"Using MKL: lib={mkl_lib}, include={mkl_inc}")
 
-if BLAS_BACKEND == "mkl":
+if BLAS_BACKEND == "aocl":
+    define_macros = [("USE_BLAS_ONLY", None)]
+    include_dirs = [pybind11.get_include(), numpy.get_include(), str(aocl_inc)]
+    extra_compile_args = ["-O3", "-std=c++17", "-fopenmp"]
+    extra_link_args = [str(blis_lib), str(flame_lib), str(utils_lib), "-fopenmp"]
+elif BLAS_BACKEND == "mkl":
     define_macros = [("USE_MKL", None)]
     include_dirs = [pybind11.get_include(), numpy.get_include(), str(mkl_inc)]
     extra_compile_args = ["-O3", "-std=c++17", "-fopenmp"]

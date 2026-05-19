@@ -4813,6 +4813,11 @@ class CircuitMPS(Circuit):
 
         gates = [parse_to_gate(g) for g in gates]
 
+        # Try all-gates C++ path: single chain conversion, all gate types in C++
+        if os.environ.get("QUIMB_USE_TENSOR_CXX_RUN_MPS_ALL") == "1":
+            if self._try_apply_all_gates_cxx(gates, **gate_opts):
+                return
+
         # Try fast C++ path: process all adjacent gates in one call
         if os.environ.get("QUIMB_USE_TENSOR_CXX_RUN_MPS") == "1":
             if self._try_apply_gates_cxx(gates, **gate_opts):
@@ -4842,6 +4847,119 @@ class CircuitMPS(Circuit):
                         f"max_bond={self._psi.max_bond()}, "
                         f"error~={self.error_estimate():.3g}"
                     )
+
+    def _try_apply_all_gates_cxx(self, gates, **gate_opts):
+        """Process all gates via C++ run_mps_all_gates acceleration.
+
+        Single-qubit, adjacent two-qubit, and long-range two-qubit gates are
+        all handled in one C++ call with a single chain extract/write-back.
+
+        Note: CircuitPermMPS uses qubit permutation tracking that requires all
+        gates to go through _apply_gate. Skip CXX path for PermMPS.
+
+        Returns True if all gates were processed, False otherwise.
+        """
+        import numpy as np
+        from ..tensor._cxx import run_mps_all_gates as _run_mps_all_gates
+
+        mps = self._psi
+        L = mps.L
+
+        # CircuitPermMPS maintains qubit_pos that changes after non-adjacent gates.
+        if hasattr(self, 'qubit_pos'):
+            return False
+
+        gate_matrices = []
+        gate_sites = []
+        gate_types = []
+
+        for gate in gates:
+            nq = gate.total_qubit_count
+            if nq == 1:
+                qubits = gate.qubits
+                site = qubits[0]
+                G = gate.array
+                if G is None:
+                    return False
+                G = np.asarray(G, dtype=complex)
+                if G.shape != (2, 2):
+                    return False
+                gate_matrices.append(G)
+                gate_sites.append((site, -1))
+                gate_types.append(0)
+            elif nq == 2:
+                qubits = gate.qubits
+                i, j = qubits
+                G = gate.array
+                if G is None:
+                    return False
+                G = np.asarray(G, dtype=complex)
+                if G.ndim == 2:
+                    G = G.reshape(2, 2, 2, 2)
+                elif G.ndim != 4:
+                    return False
+                if i > j:
+                    G = G.transpose(1, 0, 3, 2)
+                gate_matrices.append(G)
+                gate_sites.append((min(i, j), max(i, j)))
+                is_adj = abs(i - j) == 1
+                is_swap = getattr(gate, 'label', None) == 'SWAP'
+                if is_adj and is_swap:
+                    gate_types.append(3)  # adjacent SWAP: use adjacent_swap_mps_core
+                elif is_adj:
+                    gate_types.append(1)
+                else:
+                    gate_types.append(2)
+            else:
+                return False
+
+        # Parameter conversion
+        absorb = gate_opts.get("absorb", "auto")
+        cutoff = gate_opts.get("cutoff", 1e-10)
+        cutoff_mode = gate_opts.get("cutoff_mode", "rsum2")
+        max_bond = gate_opts.get("max_bond", None)
+        renorm = gate_opts.get("renorm", None)
+        _ABSORB_MAP = {"left": -1, "both": 0, "right": 1, "auto": 1}
+        _CUTOFF_MODE_MAP = {"abs": 1, "rel": 2, "sum2": 3, "rsum2": 4}
+        absorb_int = _ABSORB_MAP.get(absorb, 1)
+        cutoff_mode_int = _CUTOFF_MODE_MAP.get(cutoff_mode, 4)
+        max_bond_int = -1 if max_bond is None else max_bond
+        renorm_int = 0 if renorm is None else renorm
+
+        def extract_chain():
+            chain = []
+            ndims = []
+            for site in range(L):
+                T = mps[site]
+                arr = np.ascontiguousarray(T.data)
+                ndim = arr.ndim
+                ndims.append(ndim)
+                if ndim == 3:
+                    arr = np.ascontiguousarray(arr.transpose(0, 2, 1))
+                elif ndim == 2 and site == 0:
+                    arr = np.ascontiguousarray(arr.transpose(1, 0))
+                chain.append(arr)
+            return chain, ndims
+
+        def write_back(result, site_ndims):
+            for site in range(L):
+                arr = np.asarray(result[site])
+                ndim = site_ndims[site]
+                if ndim == 3:
+                    arr = np.ascontiguousarray(arr.transpose(0, 2, 1))
+                elif ndim == 2 and site == 0:
+                    arr = np.ascontiguousarray(arr.transpose(1, 0))
+                mps[site].modify(data=arr)
+
+        tensor_chain, site_ndims = extract_chain()
+        result = _run_mps_all_gates(
+            tensor_chain, gate_matrices, gate_sites, gate_types,
+            absorb_int, cutoff, cutoff_mode_int, max_bond_int, renorm_int,
+        )
+        if result is None:
+            return False
+        write_back(result, site_ndims)
+        return True
 
     def _try_apply_gates_cxx(self, gates, **gate_opts):
         """Process gates via C++ acceleration.
@@ -4886,6 +5004,7 @@ class CircuitMPS(Circuit):
                 classified.append(('long_range', gate))
             else:
                 # Adjacent: pre-reshape for run_mps_gates
+                is_swap = getattr(gate, 'label', None) == 'SWAP'
                 if G.shape != (4, 4):
                     G = G.reshape(2, 2, 2, 2)
                 else:
@@ -4893,7 +5012,9 @@ class CircuitMPS(Circuit):
                         G = G.reshape(2, 2, 2, 2).transpose(1, 0, 3, 2)
                     else:
                         G = G.reshape(2, 2, 2, 2)
-                classified.append(('adj', G, min(i, j), max(i, j)))
+                # gate_type: 1=regular adj, 3=adjacent SWAP (skip matrix contraction)
+                gtype = 3 if is_swap else 1
+                classified.append(('adj', G, min(i, j), max(i, j), gtype))
 
         # Parameter conversion
         absorb = gate_opts.get("absorb", "auto")
@@ -4952,17 +5073,19 @@ class CircuitMPS(Circuit):
             # Collect consecutive adjacent gates for batch CXX processing
             pending_adj = []
             while idx < len(classified) and classified[idx][0] == 'adj':
-                _, G, si, sj = classified[idx]
-                pending_adj.append((G, si, sj))
+                _, G, si, sj, gtype = classified[idx]
+                pending_adj.append((G, si, sj, gtype))
                 idx += 1
 
             if pending_adj:
                 tensor_chain, site_ndims = extract_chain()
                 gate_matrices = [g[0] for g in pending_adj]
                 gate_sites = [(g[1], g[2]) for g in pending_adj]
+                gate_types_list = [g[3] for g in pending_adj]
                 result = _run_mps_gates(
                     tensor_chain, gate_matrices, gate_sites,
                     absorb_int, cutoff, cutoff_mode_int, max_bond_int, renorm_int,
+                    gate_types_list,
                 )
                 if result is None:
                     return False

@@ -57,6 +57,12 @@ try:
     from ._tensor_cxx import run_mps_gates as _run_mps_gates_cxx
     from ._tensor_cxx import run_mps_all_gates as _run_mps_all_gates_cxx
     from ._tensor_cxx import run_single_long_range_gate as _run_single_lr_cxx
+    from ._tensor_cxx import (
+        run_mps_left_canonicalize as _run_mps_left_canonicalize_cxx,
+        run_mps_right_canonicalize as _run_mps_right_canonicalize_cxx,
+        run_mps_shift_orthogonality_center as _run_mps_shift_orthogonality_center_cxx,
+    )
+    from ._tensor_cxx import get_run_mps_all_gates_timing as _get_run_mps_all_gates_timing_cxx
 except ImportError:  # pragma: no cover - optional extension
     _axis_map_cxx = None
     _adjacent_gate_split_cxx = None
@@ -68,6 +74,10 @@ except ImportError:  # pragma: no cover - optional extension
     _run_mps_gates_cxx = None
     _run_mps_all_gates_cxx = None
     _run_single_lr_cxx = None
+    _run_mps_left_canonicalize_cxx = None
+    _run_mps_right_canonicalize_cxx = None
+    _run_mps_shift_orthogonality_center_cxx = None
+    _get_run_mps_all_gates_timing_cxx = None
 
 
 def axis_map(source, target):
@@ -251,7 +261,8 @@ def batch_adjacent_gate_split(
 
 
 def run_mps_gates(tensor_chain, gate_matrices, gate_sites,
-                  absorb, cutoff, cutoff_mode, max_bond, renorm):
+                  absorb, cutoff, cutoff_mode, max_bond, renorm,
+                  gate_types=None):
     """Process all adjacent MPS gates in C++.
 
     Args:
@@ -259,6 +270,8 @@ def run_mps_gates(tensor_chain, gate_matrices, gate_sites,
         gate_matrices: list of gate numpy arrays (do_l, do_r, di, dj)
         gate_sites: list of (i, j) pairs (adjacent sites)
         absorb, cutoff, cutoff_mode, max_bond, renorm: SVD params
+        gate_types: optional list of ints; type=3 means adjacent SWAP
+            (skips gate matrix contraction, directly swaps physical indices)
 
     Returns:
         list of updated numpy arrays, or None if unavailable.
@@ -273,6 +286,7 @@ def run_mps_gates(tensor_chain, gate_matrices, gate_sites,
         return _run_mps_gates_cxx(
             tensor_chain, gate_matrices, gate_sites,
             absorb, cutoff, cutoff_mode, max_bond, renorm,
+            gate_types if gate_types is not None else [],
         )
     except Exception:
         return None
@@ -307,5 +321,63 @@ def run_single_long_range_gate(
             absorb_gate,
             cutoff, cutoff_mode, max_bond, renorm,
         )
+    except Exception:
+        return None
+
+
+def run_mps_left_canonicalize(tensor_chain, start, stop, normalize):
+    """Left canonicalize MPS chain in C++."""
+    if (
+        _run_mps_left_canonicalize_cxx is None
+        or os.environ.get("QUIMB_USE_TENSOR_CXX") != "1"
+        or os.environ.get("QUIMB_USE_TENSOR_CXX_CANON") != "1"
+    ):
+        return None
+    try:
+        return _run_mps_left_canonicalize_cxx(tensor_chain, start, stop, normalize)
+    except Exception:
+        return None
+
+
+def run_mps_right_canonicalize(tensor_chain, start, stop, normalize):
+    """Right canonicalize MPS chain in C++."""
+    if (
+        _run_mps_right_canonicalize_cxx is None
+        or os.environ.get("QUIMB_USE_TENSOR_CXX") != "1"
+        or os.environ.get("QUIMB_USE_TENSOR_CXX_CANON") != "1"
+    ):
+        return None
+    try:
+        return _run_mps_right_canonicalize_cxx(tensor_chain, start, stop, normalize)
+    except Exception:
+        return None
+
+
+def run_mps_shift_orthogonality_center(tensor_chain, current, new_center):
+    """Shift MPS orthogonality center in C++."""
+    if (
+        _run_mps_shift_orthogonality_center_cxx is None
+        or os.environ.get("QUIMB_USE_TENSOR_CXX") != "1"
+        or os.environ.get("QUIMB_USE_TENSOR_CXX_CANON") != "1"
+    ):
+        return None
+    try:
+        return _run_mps_shift_orthogonality_center_cxx(
+            tensor_chain, current, new_center
+        )
+    except Exception:
+        return None
+
+
+def get_run_mps_all_gates_timing():
+    """Return timing statistics for run_mps_all_gates C++ path.
+
+    Returns a dict with accumulated and last-call timing data, or None
+    if the C++ extension is unavailable.
+    """
+    if _get_run_mps_all_gates_timing_cxx is None:
+        return None
+    try:
+        return _get_run_mps_all_gates_timing_cxx()
     except Exception:
         return None

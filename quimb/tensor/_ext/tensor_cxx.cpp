@@ -4213,6 +4213,267 @@ class PersistentMPSExecutor {
         run_program(absorb, cutoff, cutoff_mode, max_bond, renorm);
     }
 
+    void run_program_slice(
+        std::size_t start,
+        std::size_t end,
+        int absorb,
+        double cutoff,
+        int cutoff_mode,
+        int max_bond,
+        int renorm
+    ) {
+        if (end < start || end > program_infos_.size()) {
+            throw std::runtime_error("PersistentMPSExecutor invalid program slice.");
+        }
+        if (chain_.empty() && end > start) {
+            throw std::runtime_error("PersistentMPSExecutor has no tensor chain.");
+        }
+
+        auto t0 = std::chrono::high_resolution_clock::now();
+        long long single_count = 0;
+        long long adj_count = 0;
+        long long swap_count = 0;
+        long long long_count = 0;
+        std::size_t local_max_tensor_size = 0;
+
+        {
+            py::gil_scoped_release release;
+            ensure_mkl_loaded();
+
+            auto validate_two_site = [&](const PersistentGateInfo& gi, const char* what) {
+                if (gi.i < 0 || gi.j < 0 ||
+                    static_cast<std::size_t>(gi.i) >= chain_.size() ||
+                    static_cast<std::size_t>(gi.j) >= chain_.size()) {
+                    throw std::runtime_error(std::string(what) + " gate site is out of range.");
+                }
+            };
+
+            auto apply_one = [&](std::size_t idx) {
+                const auto& gi = program_infos_[idx];
+                const auto& G = program_gates_[idx];
+                if (gi.type == 0) {
+                    if (gi.i < 0 || static_cast<std::size_t>(gi.i) >= chain_.size()) {
+                        throw std::runtime_error("Single-qubit gate site is out of range.");
+                    }
+                    apply_single_gate_core(chain_[static_cast<std::size_t>(gi.i)], G, gi.i);
+                    ++single_count;
+                } else if (gi.type == 1) {
+                    validate_two_site(gi, "Adjacent");
+                    adjacent_gate_split_core(
+                        chain_[static_cast<std::size_t>(gi.i)],
+                        chain_[static_cast<std::size_t>(gi.j)],
+                        G.data(),
+                        absorb,
+                        cutoff,
+                        cutoff_mode,
+                        max_bond,
+                        renorm,
+                        nullptr
+                    );
+                    ++adj_count;
+                } else if (gi.type == 3) {
+                    validate_two_site(gi, "SWAP");
+                    adjacent_swap_mps_core(
+                        chain_[static_cast<std::size_t>(gi.i)],
+                        chain_[static_cast<std::size_t>(gi.j)],
+                        absorb,
+                        cutoff,
+                        cutoff_mode,
+                        max_bond,
+                        renorm
+                    );
+                    ++swap_count;
+                } else {
+                    validate_two_site(gi, "Long-range");
+                    apply_long_range_gate_on_chain(
+                        chain_,
+                        static_cast<int>(chain_.size()),
+                        G,
+                        gi.i,
+                        gi.j,
+                        absorb,
+                        cutoff,
+                        cutoff_mode,
+                        max_bond,
+                        renorm
+                    );
+                    ++long_count;
+                }
+            };
+
+            for (std::size_t idx = start; idx < end; ++idx) {
+                auto tg0 = std::chrono::high_resolution_clock::now();
+                apply_one(idx);
+                t_gate_s_ += std::chrono::duration<double>(
+                    std::chrono::high_resolution_clock::now() - tg0).count();
+            }
+
+            for (const auto& tensor : chain_) {
+                local_max_tensor_size = std::max(local_max_tensor_size, tensor.data.size());
+            }
+        }
+
+        const double elapsed =
+            std::chrono::duration<double>(
+                std::chrono::high_resolution_clock::now() - t0).count();
+        t_program_s_ += elapsed;
+        ++program_runs_;
+        const long long total = single_count + adj_count + swap_count + long_count;
+        applied_gates_ += total;
+        single_gates_ += single_count;
+        adj_gates_ += adj_count;
+        swap_gates_ += swap_count;
+        long_range_gates_ += long_count;
+        max_tensor_size_ = std::max(max_tensor_size_, local_max_tensor_size);
+        last_program_gates_ = total;
+        last_program_s_ = elapsed;
+    }
+
+    void run_mpi_segmented_program(
+        int comm_f,
+        int rank,
+        py::list rank_starts_py,
+        py::list rank_ends_py,
+        int absorb,
+        double cutoff,
+        int cutoff_mode,
+        int max_bond,
+        int renorm,
+        int tag_seed
+    ) {
+        const std::size_t nranks = py::len(rank_starts_py);
+        if (nranks != py::len(rank_ends_py) || nranks == 0) {
+            throw std::runtime_error("PersistentMPSExecutor invalid rank ranges.");
+        }
+        std::vector<int> starts(nranks), ends(nranks);
+        for (std::size_t r = 0; r < nranks; ++r) {
+            starts[r] = py::cast<int>(rank_starts_py[r]);
+            ends[r] = py::cast<int>(rank_ends_py[r]);
+        }
+        if (rank < 0 || static_cast<std::size_t>(rank) >= nranks) {
+            throw std::runtime_error("PersistentMPSExecutor invalid MPI rank.");
+        }
+        const int my_start = starts[static_cast<std::size_t>(rank)];
+        MPI_Comm comm = comm_from_fortran(comm_f);
+
+        auto site_rank = [&](int site) {
+            for (std::size_t r = 0; r < nranks; ++r) {
+                if (starts[r] <= site && site < ends[r]) {
+                    return static_cast<int>(r);
+                }
+            }
+            throw std::runtime_error("PersistentMPSExecutor program site out of range.");
+        };
+
+        auto owner_for = [&](const PersistentGateInfo& gi) {
+            if (gi.j < 0) {
+                return site_rank(gi.i);
+            }
+            const int lo_rank = site_rank(std::min(gi.i, gi.j));
+            const int hi_rank = site_rank(std::max(gi.i, gi.j));
+            return lo_rank == hi_rank ? lo_rank : -1;
+        };
+
+        auto localize = [&](PersistentGateInfo gi) {
+            gi.i -= my_start;
+            if (gi.j >= 0) {
+                gi.j -= my_start;
+            }
+            return gi;
+        };
+
+        std::size_t idx = 0;
+        while (idx < program_infos_.size()) {
+            const int owner = owner_for(program_infos_[idx]);
+            if (owner >= 0) {
+                const std::size_t start_idx = idx;
+                ++idx;
+                while (idx < program_infos_.size() && owner_for(program_infos_[idx]) == owner) {
+                    ++idx;
+                }
+                if (owner == rank) {
+                    std::vector<PersistentGateInfo> saved;
+                    saved.reserve(idx - start_idx);
+                    for (std::size_t pos = start_idx; pos < idx; ++pos) {
+                        saved.push_back(program_infos_[pos]);
+                        program_infos_[pos] = localize(program_infos_[pos]);
+                    }
+                    run_program_slice(
+                        start_idx,
+                        idx,
+                        absorb,
+                        cutoff,
+                        cutoff_mode,
+                        max_bond,
+                        renorm);
+                    for (std::size_t off = 0; off < saved.size(); ++off) {
+                        program_infos_[start_idx + off] = saved[off];
+                    }
+                }
+                continue;
+            }
+
+            const auto& gi = program_infos_[idx];
+            if (gi.j < 0 || std::abs(gi.i - gi.j) != 1) {
+                throw std::runtime_error(
+                    "PersistentMPSExecutor MPI segmented boundary gate must be adjacent.");
+            }
+            const int lo = std::min(gi.i, gi.j);
+            const int hi = std::max(gi.i, gi.j);
+            const int left_rank = site_rank(lo);
+            const int right_rank = site_rank(hi);
+            const int tag_base = tag_seed + static_cast<int>((idx % 2048) * 4);
+            const auto& G = program_gates_[idx];
+
+            if (rank == left_rank) {
+                const std::size_t local_site = static_cast<std::size_t>(lo - my_start);
+                if (local_site >= chain_.size()) {
+                    throw std::runtime_error("PersistentMPSExecutor left boundary site out of range.");
+                }
+                {
+                    py::gil_scoped_release release;
+                    send_mps_tensor(comm, right_rank, tag_base, tag_base + 1, chain_[local_site]);
+                    chain_[local_site] = recv_mps_tensor(
+                        comm,
+                        right_rank,
+                        tag_base + 2,
+                        tag_base + 3);
+                }
+                ++boundary_left_calls_;
+                max_tensor_size_ = std::max(max_tensor_size_, chain_[local_site].data.size());
+            } else if (rank == right_rank) {
+                const std::size_t local_site = static_cast<std::size_t>(hi - my_start);
+                if (local_site >= chain_.size()) {
+                    throw std::runtime_error("PersistentMPSExecutor right boundary site out of range.");
+                }
+                auto t0 = std::chrono::high_resolution_clock::now();
+                {
+                    py::gil_scoped_release release;
+                    MPSTensor left = recv_mps_tensor(comm, left_rank, tag_base, tag_base + 1);
+                    adjacent_gate_split_core(
+                        left,
+                        chain_[local_site],
+                        G.data(),
+                        absorb,
+                        cutoff,
+                        cutoff_mode,
+                        max_bond,
+                        renorm,
+                        nullptr
+                    );
+                    send_mps_tensor(comm, left_rank, tag_base + 2, tag_base + 3, left);
+                    max_tensor_size_ = std::max(max_tensor_size_, left.data.size());
+                }
+                const double elapsed = std::chrono::duration<double>(
+                    std::chrono::high_resolution_clock::now() - t0).count();
+                t_boundary_right_s_ += elapsed;
+                ++boundary_right_calls_;
+                max_tensor_size_ = std::max(max_tensor_size_, chain_[local_site].data.size());
+            }
+            ++idx;
+        }
+    }
+
     void run_program(
         int absorb,
         double cutoff,
@@ -4671,7 +4932,27 @@ struct TensorHeader {
     long long dims[kMaxNdim];
 };
 
+std::mutex g_mpi_init_mutex;
+bool g_mpi_initialized_by_tensor_cxx = false;
+bool g_mpi_finalize_registered = false;
+
+void ensure_mpi_initialized();
+
+void finalize_mpi_if_needed() noexcept {
+    if (!g_mpi_initialized_by_tensor_cxx) {
+        return;
+    }
+    int initialized = 0;
+    int finalized = 0;
+    MPI_Initialized(&initialized);
+    MPI_Finalized(&finalized);
+    if (initialized && !finalized) {
+        MPI_Finalize();
+    }
+}
+
 MPI_Comm comm_from_fortran(int comm_f) {
+    ensure_mpi_initialized();
     return MPI_Comm_f2c(static_cast<MPI_Fint>(comm_f));
 }
 
@@ -4690,6 +4971,37 @@ void check_mpi(int rc, const char *where) {
         oss << ": " << std::string(err, static_cast<size_t>(len));
     }
     throw std::runtime_error(oss.str());
+}
+
+void ensure_mpi_initialized() {
+    int initialized = 0;
+    int finalized = 0;
+    MPI_Initialized(&initialized);
+    MPI_Finalized(&finalized);
+    if (finalized) {
+        throw std::runtime_error("MPI has already been finalized.");
+    }
+    if (initialized) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_mpi_init_mutex);
+    MPI_Initialized(&initialized);
+    MPI_Finalized(&finalized);
+    if (finalized) {
+        throw std::runtime_error("MPI has already been finalized.");
+    }
+    if (!initialized) {
+        int provided = 0;
+        check_mpi(
+            MPI_Init_thread(nullptr, nullptr, MPI_THREAD_SERIALIZED, &provided),
+            "MPI_Init_thread");
+        g_mpi_initialized_by_tensor_cxx = true;
+        if (!g_mpi_finalize_registered) {
+            std::atexit(finalize_mpi_if_needed);
+            g_mpi_finalize_registered = true;
+        }
+    }
 }
 
 size_t checked_numel(const TensorHeader &header) {
@@ -5171,10 +5483,41 @@ int allreduce_max_int(int comm_f, int value) {
     return result;
 }
 
+double allreduce_sum_double(int comm_f, double value) {
+    MPI_Comm comm = comm_from_fortran(comm_f);
+    double result = 0.0;
+    {
+        py::gil_scoped_release release;
+        check_mpi(
+            MPI_Allreduce(&value, &result, 1, MPI_DOUBLE, MPI_SUM, comm),
+            "MPI_Allreduce");
+    }
+    return result;
+}
+
 void barrier(int comm_f) {
     MPI_Comm comm = comm_from_fortran(comm_f);
     py::gil_scoped_release release;
     check_mpi(MPI_Barrier(comm), "MPI_Barrier");
+}
+
+int world_comm_f() {
+    ensure_mpi_initialized();
+    return static_cast<int>(MPI_Comm_c2f(MPI_COMM_WORLD));
+}
+
+int world_rank() {
+    ensure_mpi_initialized();
+    int rank = 0;
+    check_mpi(MPI_Comm_rank(MPI_COMM_WORLD, &rank), "MPI_Comm_rank");
+    return rank;
+}
+
+int world_size() {
+    ensure_mpi_initialized();
+    int size = 0;
+    check_mpi(MPI_Comm_size(MPI_COMM_WORLD, &size), "MPI_Comm_size");
+    return size;
 }
 
 int comm_rank(int comm_f) {
@@ -5281,6 +5624,7 @@ py::dict mpi_status() {
     py::dict d;
     d["initialized"] = initialized != 0;
     d["finalized"] = finalized != 0;
+    d["initialized_by_tensor_cxx"] = g_mpi_initialized_by_tensor_cxx;
     if (initialized && !finalized) {
         char version[MPI_MAX_LIBRARY_VERSION_STRING];
         int len = 0;
@@ -6963,6 +7307,20 @@ PYBIND11_MODULE(_tensor_cxx, m) {
             py::arg("renorm")
         )
         .def(
+            "run_mpi_segmented_program",
+            &PersistentMPSExecutor::run_mpi_segmented_program,
+            py::arg("comm_f"),
+            py::arg("rank"),
+            py::arg("rank_starts"),
+            py::arg("rank_ends"),
+            py::arg("absorb"),
+            py::arg("cutoff"),
+            py::arg("cutoff_mode"),
+            py::arg("max_bond"),
+            py::arg("renorm"),
+            py::arg("tag_seed")
+        )
+        .def(
             "apply_gates",
             &PersistentMPSExecutor::apply_gates,
             py::arg("gate_matrices"),
@@ -7136,10 +7494,28 @@ PYBIND11_MODULE(_tensor_cxx, m) {
         py::arg("value"),
         "Compute an integer max reduction using C++ MPI.");
     m.def(
+        "allreduce_sum_double",
+        &allreduce_sum_double,
+        py::arg("comm_f"),
+        py::arg("value"),
+        "Compute a double sum reduction using C++ MPI.");
+    m.def(
         "barrier",
         &barrier,
         py::arg("comm_f"),
         "Synchronize all ranks using C++ MPI.");
+    m.def(
+        "world_comm_f",
+        &world_comm_f,
+        "Return MPI_COMM_WORLD as a Fortran communicator handle.");
+    m.def(
+        "world_rank",
+        &world_rank,
+        "Return rank in MPI_COMM_WORLD.");
+    m.def(
+        "world_size",
+        &world_size,
+        "Return size of MPI_COMM_WORLD.");
     m.def(
         "comm_rank",
         &comm_rank,
