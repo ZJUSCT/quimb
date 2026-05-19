@@ -3699,6 +3699,13 @@ struct CompiledRouteOp {
     int kind = 0;  // 0=gate, 1=swap
 };
 
+struct GateSpec {
+    int type = 0;
+    int q0 = 0;
+    int q1 = -1;
+    double param = 0.0;
+};
+
 static std::vector<std::vector<std::complex<double>>> extract_gate_matrices_py(
     py::list gate_matrices
 ) {
@@ -3748,6 +3755,50 @@ static std::vector<CompiledRouteOp> extract_compiled_route_ops_py(py::list ops) 
     return out;
 }
 
+static std::vector<CompiledRouteOp> extract_compiled_route_ops_packed_py(py::dict compiled) {
+    auto source_info = compiled["ops_source"].cast<py::array_t<int, py::array::c_style | py::array::forcecast>>().request();
+    auto i_info = compiled["ops_i"].cast<py::array_t<int, py::array::c_style | py::array::forcecast>>().request();
+    auto j_info = compiled["ops_j"].cast<py::array_t<int, py::array::c_style | py::array::forcecast>>().request();
+    auto rev_info = compiled["ops_reversed"].cast<py::array_t<int, py::array::c_style | py::array::forcecast>>().request();
+    auto kind_info = compiled["ops_kind"].cast<py::array_t<int, py::array::c_style | py::array::forcecast>>().request();
+    const std::size_t n_ops = static_cast<std::size_t>(source_info.size);
+    if (i_info.size != source_info.size || j_info.size != source_info.size ||
+        rev_info.size != source_info.size || kind_info.size != source_info.size) {
+        throw std::runtime_error("Packed compiled route arrays length mismatch.");
+    }
+    auto* source = static_cast<int*>(source_info.ptr);
+    auto* i = static_cast<int*>(i_info.ptr);
+    auto* j = static_cast<int*>(j_info.ptr);
+    auto* rev = static_cast<int*>(rev_info.ptr);
+    auto* kind = static_cast<int*>(kind_info.ptr);
+    std::vector<CompiledRouteOp> out(n_ops);
+    for (std::size_t idx = 0; idx < n_ops; ++idx) {
+        out[idx].source = source[idx];
+        out[idx].i = i[idx];
+        out[idx].j = j[idx];
+        out[idx].reversed_axes = rev[idx];
+        out[idx].kind = kind[idx];
+    }
+    return out;
+}
+
+static std::vector<GateSpec> extract_gate_specs_py(py::list gate_specs) {
+    const std::size_t n_gates = py::len(gate_specs);
+    std::vector<GateSpec> specs(n_gates);
+    for (std::size_t g = 0; g < n_gates; ++g) {
+        auto t = gate_specs[g].cast<py::tuple>();
+        if (py::len(t) < 3) {
+            throw std::runtime_error("Gate spec must be (type, param, qubits).");
+        }
+        auto qubits = t[2].cast<py::tuple>();
+        specs[g].type = py::cast<int>(t[0]);
+        specs[g].param = py::cast<double>(t[1]);
+        specs[g].q0 = py::cast<int>(qubits[0]);
+        specs[g].q1 = py::len(qubits) > 1 ? py::cast<int>(qubits[1]) : -1;
+    }
+    return specs;
+}
+
 static std::vector<std::complex<double>> reverse_two_qubit_gate_axes(
     const std::vector<std::complex<double>>& gate
 ) {
@@ -3767,6 +3818,242 @@ static std::vector<std::complex<double>> reverse_two_qubit_gate_axes(
         }
     }
     return out;
+}
+
+static std::vector<std::complex<double>> gate_matrix_from_spec(const GateSpec& spec) {
+    constexpr double inv_sqrt2 = 0.70710678118654752440;
+    switch (spec.type) {
+        case 1:  // H
+            return {
+                {inv_sqrt2, 0.0}, {inv_sqrt2, 0.0},
+                {inv_sqrt2, 0.0}, {-inv_sqrt2, 0.0},
+            };
+        case 2: {  // CU1 / controlled phase
+            const std::complex<double> phase =
+                std::exp(std::complex<double>(0.0, spec.param));
+            return {
+                {1.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0},
+                {0.0, 0.0}, {1.0, 0.0}, {0.0, 0.0}, {0.0, 0.0},
+                {0.0, 0.0}, {0.0, 0.0}, {1.0, 0.0}, {0.0, 0.0},
+                {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}, phase,
+            };
+        }
+        case 3:  // CX / CNOT
+            return {
+                {1.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0},
+                {0.0, 0.0}, {1.0, 0.0}, {0.0, 0.0}, {0.0, 0.0},
+                {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}, {1.0, 0.0},
+                {0.0, 0.0}, {0.0, 0.0}, {1.0, 0.0}, {0.0, 0.0},
+            };
+        case 4:  // CZ
+            return {
+                {1.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0},
+                {0.0, 0.0}, {1.0, 0.0}, {0.0, 0.0}, {0.0, 0.0},
+                {0.0, 0.0}, {0.0, 0.0}, {1.0, 0.0}, {0.0, 0.0},
+                {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}, {-1.0, 0.0},
+            };
+        default:
+            throw std::runtime_error("Unsupported gate spec type.");
+    }
+}
+
+struct DynamicCompileResult {
+    std::vector<CompiledRouteOp> ops;
+    std::vector<int> physical_to_logical;
+    std::vector<int> logical_to_physical;
+    bool has_layout = false;
+    long long routing_swaps = 0;
+    long long lookahead_decisions = 0;
+    long long lookahead_right_moves = 0;
+};
+
+static std::vector<GateSpec> build_qft_gate_specs(int n_sites) {
+    if (n_sites < 0) {
+        throw std::runtime_error("QFT gate spec count requires non-negative sites.");
+    }
+    std::vector<GateSpec> specs;
+    specs.reserve(static_cast<std::size_t>(n_sites) * static_cast<std::size_t>(n_sites + 1) / 2);
+    const double pi = std::acos(-1.0);
+    for (int q = 0; q < n_sites; ++q) {
+        GateSpec h;
+        h.type = 1;
+        h.q0 = q;
+        specs.push_back(h);
+        for (int r = q + 1; r < n_sites; ++r) {
+            GateSpec cu1;
+            cu1.type = 2;
+            cu1.q0 = q;
+            cu1.q1 = r;
+            cu1.param = std::ldexp(pi, -(r - q + 1));
+            specs.push_back(cu1);
+        }
+    }
+    return specs;
+}
+
+static DynamicCompileResult compile_dynamic_gate_specs(
+    int n_sites,
+    const std::vector<GateSpec>& specs,
+    const std::vector<int>& rank_by_site,
+    int lookahead,
+    const std::vector<int>* initial_physical_to_logical = nullptr
+) {
+    if (n_sites <= 0) {
+        throw std::runtime_error("Dynamic route compiler requires at least one site.");
+    }
+    if (static_cast<int>(rank_by_site.size()) != n_sites) {
+        throw std::runtime_error("Dynamic route compiler rank_by_site length mismatch.");
+    }
+
+    std::vector<std::vector<int>> gate_qubits;
+    gate_qubits.reserve(specs.size());
+    std::vector<std::pair<int, int>> future_twoq;
+    for (const auto& spec : specs) {
+        if (spec.q0 < 0 || spec.q0 >= n_sites || (spec.q1 >= n_sites)) {
+            throw std::runtime_error("Dynamic route compiler gate qubit out of range.");
+        }
+        if (spec.q1 >= 0) {
+            gate_qubits.push_back({spec.q0, spec.q1});
+            future_twoq.emplace_back(spec.q0, spec.q1);
+        } else {
+            gate_qubits.push_back({spec.q0});
+        }
+    }
+
+    std::vector<int> base_physical_to_logical(static_cast<std::size_t>(n_sites));
+    if (initial_physical_to_logical == nullptr) {
+        std::iota(base_physical_to_logical.begin(), base_physical_to_logical.end(), 0);
+    } else {
+        base_physical_to_logical = *initial_physical_to_logical;
+    }
+    std::vector<int> label_at_site(static_cast<std::size_t>(n_sites));
+    std::vector<int> label_positions(static_cast<std::size_t>(n_sites));
+    std::iota(label_at_site.begin(), label_at_site.end(), 0);
+    std::iota(label_positions.begin(), label_positions.end(), 0);
+
+    DynamicCompileResult result;
+    result.ops.reserve(specs.size());
+    long long routing_swaps = 0;
+    long long lookahead_decisions = 0;
+    long long lookahead_right_moves = 0;
+    int twoq_index = 0;
+    lookahead = std::max(1, lookahead);
+
+    auto append_op = [&](int source, int i, int j, int reversed, int kind) {
+        CompiledRouteOp op;
+        op.source = source;
+        op.i = i;
+        op.j = j;
+        op.reversed_axes = reversed;
+        op.kind = kind;
+        result.ops.push_back(op);
+    };
+
+    auto append_swap = [&](int site) {
+        append_op(-1, site, site + 1, 0, 1);
+        ++routing_swaps;
+        const int left_label = label_at_site[static_cast<std::size_t>(site)];
+        const int right_label = label_at_site[static_cast<std::size_t>(site + 1)];
+        std::swap(
+            label_at_site[static_cast<std::size_t>(site)],
+            label_at_site[static_cast<std::size_t>(site + 1)]);
+        label_positions[static_cast<std::size_t>(left_label)] = site + 1;
+        label_positions[static_cast<std::size_t>(right_label)] = site;
+    };
+
+    auto score_after_swap = [&](int swap_site, int current_twoq_index) {
+        const int left_label = label_at_site[static_cast<std::size_t>(swap_site)];
+        const int right_label = label_at_site[static_cast<std::size_t>(swap_site + 1)];
+        std::vector<int> trial = label_positions;
+        trial[static_cast<std::size_t>(left_label)] = swap_site + 1;
+        trial[static_cast<std::size_t>(right_label)] = swap_site;
+        double score = 0.0;
+        const int stop = std::min(
+            static_cast<int>(future_twoq.size()),
+            current_twoq_index + lookahead);
+        double weight = 1.0;
+        for (int future_idx = current_twoq_index; future_idx < stop; ++future_idx) {
+            const auto [a, b] = future_twoq[static_cast<std::size_t>(future_idx)];
+            const int pa = trial[static_cast<std::size_t>(a)];
+            const int pb = trial[static_cast<std::size_t>(b)];
+            const int span = std::abs(pa - pb);
+            if (span > 1) {
+                score += weight * static_cast<double>(span - 1);
+            }
+            score += weight * 2.0 *
+                static_cast<double>(std::abs(
+                    rank_by_site[static_cast<std::size_t>(pa)] -
+                    rank_by_site[static_cast<std::size_t>(pb)]));
+            weight *= 0.75;
+        }
+        return score;
+    };
+
+    auto choose_dynamic_swap = [&](int left_label, int right_label) {
+        const int left_pos = label_positions[static_cast<std::size_t>(left_label)];
+        const int right_pos = label_positions[static_cast<std::size_t>(right_label)];
+        const int left_move_site = left_pos < right_pos ? left_pos : left_pos - 1;
+        const int right_move_site = left_pos < right_pos ? right_pos - 1 : right_pos;
+        if (lookahead <= 1 || left_move_site == right_move_site) {
+            return std::make_pair(left_move_site, false);
+        }
+        const double left_score = score_after_swap(left_move_site, twoq_index);
+        const double right_score = score_after_swap(right_move_site, twoq_index);
+        ++lookahead_decisions;
+        if (right_score + 1e-12 < left_score) {
+            ++lookahead_right_moves;
+            return std::make_pair(right_move_site, true);
+        }
+        return std::make_pair(left_move_site, false);
+    };
+
+    for (std::size_t gate_idx = 0; gate_idx < gate_qubits.size(); ++gate_idx) {
+        const auto& qubits = gate_qubits[gate_idx];
+        if (qubits.size() == 1) {
+            const int q = qubits[0];
+            append_op(
+                static_cast<int>(gate_idx),
+                label_positions[static_cast<std::size_t>(q)],
+                -1,
+                0,
+                0);
+            continue;
+        }
+        const int left_label = qubits[0];
+        const int right_label = qubits[1];
+        while (std::abs(label_positions[static_cast<std::size_t>(left_label)] -
+                        label_positions[static_cast<std::size_t>(right_label)]) > 1) {
+            const auto [swap_site, moved_right] =
+                choose_dynamic_swap(left_label, right_label);
+            (void)moved_right;
+            append_swap(swap_site);
+        }
+
+        const int pa = label_positions[static_cast<std::size_t>(left_label)];
+        const int pb = label_positions[static_cast<std::size_t>(right_label)];
+        if (pa <= pb) {
+            append_op(static_cast<int>(gate_idx), pa, pb, 0, 0);
+        } else {
+            append_op(static_cast<int>(gate_idx), pb, pa, 1, 0);
+        }
+        ++twoq_index;
+    }
+
+    result.physical_to_logical.assign(static_cast<std::size_t>(n_sites), 0);
+    result.logical_to_physical.assign(static_cast<std::size_t>(n_sites), 0);
+    for (int physical = 0; physical < n_sites; ++physical) {
+        const int start_label = label_at_site[static_cast<std::size_t>(physical)];
+        const int logical = base_physical_to_logical[static_cast<std::size_t>(start_label)];
+        result.physical_to_logical[static_cast<std::size_t>(physical)] = logical;
+        result.logical_to_physical[static_cast<std::size_t>(logical)] = physical;
+        if (logical != physical) {
+            result.has_layout = true;
+        }
+    }
+    result.routing_swaps = routing_swaps;
+    result.lookahead_decisions = lookahead_decisions;
+    result.lookahead_right_moves = lookahead_right_moves;
+    return result;
 }
 
 static py::array_t<std::complex<double>> tensor_to_py_array(const MPSTensor& tensor) {
@@ -4166,6 +4453,90 @@ class PersistentRoutingState {
         return out;
     }
 
+    py::dict compile_dynamic_packed(py::list gates, py::list rank_by_site_py, int lookahead) {
+        require_sites();
+        if (static_cast<int>(py::len(rank_by_site_py)) != n_sites_) {
+            throw std::runtime_error("PersistentRoutingState rank_by_site length mismatch.");
+        }
+
+        auto t0 = std::chrono::high_resolution_clock::now();
+        std::vector<int> rank_by_site(static_cast<std::size_t>(n_sites_), 0);
+        for (int site = 0; site < n_sites_; ++site) {
+            rank_by_site[static_cast<std::size_t>(site)] = py::cast<int>(rank_by_site_py[site]);
+        }
+
+        std::vector<GateSpec> specs;
+        specs.reserve(py::len(gates));
+        for (py::handle gate_obj : gates) {
+            const auto qubits = route_qubits_from_gate(gate_obj);
+            GateSpec spec;
+            if (qubits.size() == 2) {
+                check_label(qubits[0]);
+                check_label(qubits[1]);
+                spec.q0 = qubits[0];
+                spec.q1 = qubits[1];
+            } else if (qubits.size() == 1) {
+                check_label(qubits[0]);
+                spec.q0 = qubits[0];
+                spec.q1 = -1;
+            } else {
+                spec.q0 = 0;
+                spec.q1 = -1;
+            }
+            specs.push_back(spec);
+        }
+        DynamicCompileResult compiled = compile_dynamic_gate_specs(
+            n_sites_,
+            specs,
+            rank_by_site,
+            lookahead,
+            &physical_to_logical_);
+        physical_to_logical_ = compiled.physical_to_logical;
+        logical_to_physical_ = compiled.logical_to_physical;
+        has_layout_ = compiled.has_layout;
+
+        ++programs_;
+        emitted_ops_ += static_cast<long long>(compiled.ops.size());
+        swaps_ += compiled.routing_swaps;
+        lookahead_decisions_ += compiled.lookahead_decisions;
+        lookahead_right_moves_ += compiled.lookahead_right_moves;
+        t_compile_s_ += std::chrono::duration<double>(
+            std::chrono::high_resolution_clock::now() - t0).count();
+
+        std::vector<int> ops_source;
+        std::vector<int> ops_i;
+        std::vector<int> ops_j;
+        std::vector<int> ops_reversed;
+        std::vector<int> ops_kind;
+        ops_source.reserve(compiled.ops.size());
+        ops_i.reserve(compiled.ops.size());
+        ops_j.reserve(compiled.ops.size());
+        ops_reversed.reserve(compiled.ops.size());
+        ops_kind.reserve(compiled.ops.size());
+        for (const auto& op : compiled.ops) {
+            ops_source.push_back(op.source);
+            ops_i.push_back(op.i);
+            ops_j.push_back(op.j);
+            ops_reversed.push_back(op.reversed_axes);
+            ops_kind.push_back(op.kind);
+        }
+
+        py::dict out;
+        out["ops_source"] = py::array_t<int>(ops_source.size(), ops_source.data());
+        out["ops_i"] = py::array_t<int>(ops_i.size(), ops_i.data());
+        out["ops_j"] = py::array_t<int>(ops_j.size(), ops_j.data());
+        out["ops_reversed"] = py::array_t<int>(ops_reversed.size(), ops_reversed.data());
+        out["ops_kind"] = py::array_t<int>(ops_kind.size(), ops_kind.data());
+        out["physical_to_logical"] = physical_to_logical();
+        out["logical_to_physical"] = logical_to_physical();
+        out["has_layout"] = has_layout_;
+        out["routing_swaps"] = compiled.routing_swaps;
+        out["emitted_ops"] = static_cast<long long>(compiled.ops.size());
+        out["lookahead_decisions"] = compiled.lookahead_decisions;
+        out["lookahead_right_moves"] = compiled.lookahead_right_moves;
+        return out;
+    }
+
     py::dict stats() const {
         py::dict d;
         d["programs"] = programs_;
@@ -4237,12 +4608,18 @@ class PersistentMPSExecutor {
         applied_gates_ = 0;
         program_runs_ = 0;
         batch_runs_ = 0;
+        boundary_runs_ = 0;
         boundary_left_calls_ = 0;
         boundary_right_calls_ = 0;
         t_program_s_ = 0.0;
         t_gate_s_ = 0.0;
         t_boundary_right_s_ = 0.0;
         t_extract_program_s_ = 0.0;
+        t_segment_plan_s_ = 0.0;
+        t_segment_localize_s_ = 0.0;
+        t_gate_specs_s_ = 0.0;
+        t_packed_ops_s_ = 0.0;
+        t_build_program_s_ = 0.0;
     }
 
     std::size_t num_sites() const {
@@ -4266,6 +4643,43 @@ class PersistentMPSExecutor {
         auto t0 = std::chrono::high_resolution_clock::now();
         const auto source_gates = extract_gate_matrices_py(source_gate_matrices);
         const auto ops = extract_compiled_route_ops_py(compiled_ops);
+        load_compiled_route_program_from_ops(source_gates, ops);
+        t_extract_program_s_ +=
+            std::chrono::duration<double>(
+                std::chrono::high_resolution_clock::now() - t0).count();
+    }
+
+    void load_compiled_route_gates_program(py::list gate_specs, py::dict packed_compiled) {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        auto t_specs0 = std::chrono::high_resolution_clock::now();
+        const auto specs = extract_gate_specs_py(gate_specs);
+        t_gate_specs_s_ +=
+            std::chrono::duration<double>(
+                std::chrono::high_resolution_clock::now() - t_specs0).count();
+        auto t_ops0 = std::chrono::high_resolution_clock::now();
+        const auto ops = extract_compiled_route_ops_packed_py(packed_compiled);
+        t_packed_ops_s_ +=
+            std::chrono::duration<double>(
+                std::chrono::high_resolution_clock::now() - t_ops0).count();
+        auto t_build0 = std::chrono::high_resolution_clock::now();
+        std::vector<std::vector<std::complex<double>>> source_gates;
+        source_gates.reserve(specs.size());
+        for (const auto& spec : specs) {
+            source_gates.push_back(gate_matrix_from_spec(spec));
+        }
+        load_compiled_route_program_from_ops(source_gates, ops);
+        t_build_program_s_ +=
+            std::chrono::duration<double>(
+                std::chrono::high_resolution_clock::now() - t_build0).count();
+        t_extract_program_s_ +=
+            std::chrono::duration<double>(
+                std::chrono::high_resolution_clock::now() - t0).count();
+    }
+
+    void load_compiled_route_program_from_ops(
+        const std::vector<std::vector<std::complex<double>>>& source_gates,
+        const std::vector<CompiledRouteOp>& ops
+    ) {
 
         program_gates_.clear();
         program_infos_.clear();
@@ -4307,10 +4721,6 @@ class PersistentMPSExecutor {
             }
             program_infos_.push_back(info);
         }
-
-        t_extract_program_s_ +=
-            std::chrono::duration<double>(
-                std::chrono::high_resolution_clock::now() - t0).count();
     }
 
     void run_compiled_route_program(
@@ -4339,6 +4749,122 @@ class PersistentMPSExecutor {
             max_bond,
             renorm,
             tag_seed);
+    }
+
+    void run_compiled_route_gates_program(
+        py::list gate_specs,
+        py::dict packed_compiled,
+        int comm_f,
+        int rank,
+        py::list rank_starts,
+        py::list rank_ends,
+        int absorb,
+        double cutoff,
+        int cutoff_mode,
+        int max_bond,
+        int renorm,
+        int tag_seed
+    ) {
+        load_compiled_route_gates_program(gate_specs, packed_compiled);
+        run_mpi_segmented_program(
+            comm_f,
+            rank,
+            rank_starts,
+            rank_ends,
+            absorb,
+            cutoff,
+            cutoff_mode,
+            max_bond,
+            renorm,
+            tag_seed);
+    }
+
+    py::dict run_qft_dynamic_program(
+        int n_sites,
+        int comm_f,
+        int rank,
+        py::list rank_starts,
+        py::list rank_ends,
+        int lookahead,
+        int absorb,
+        double cutoff,
+        int cutoff_mode,
+        int max_bond,
+        int renorm,
+        int tag_seed
+    ) {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        const std::size_t nranks = py::len(rank_starts);
+        if (nranks != py::len(rank_ends) || nranks == 0) {
+            throw std::runtime_error("PersistentMPSExecutor invalid rank ranges.");
+        }
+        std::vector<int> starts(nranks), ends(nranks);
+        int total_sites = 0;
+        for (std::size_t r = 0; r < nranks; ++r) {
+            starts[r] = py::cast<int>(rank_starts[r]);
+            ends[r] = py::cast<int>(rank_ends[r]);
+            total_sites = std::max(total_sites, ends[r]);
+        }
+        if (total_sites != n_sites) {
+            throw std::runtime_error("QFT dynamic program n_sites/rank range mismatch.");
+        }
+        std::vector<int> rank_by_site(static_cast<std::size_t>(n_sites), 0);
+        for (std::size_t r = 0; r < nranks; ++r) {
+            for (int site = starts[r]; site < ends[r]; ++site) {
+                rank_by_site[static_cast<std::size_t>(site)] = static_cast<int>(r);
+            }
+        }
+
+        auto t_specs0 = std::chrono::high_resolution_clock::now();
+        const auto specs = build_qft_gate_specs(n_sites);
+        t_gate_specs_s_ += std::chrono::duration<double>(
+            std::chrono::high_resolution_clock::now() - t_specs0).count();
+
+        auto t_route0 = std::chrono::high_resolution_clock::now();
+        const auto compiled = compile_dynamic_gate_specs(
+            n_sites,
+            specs,
+            rank_by_site,
+            lookahead);
+        const double route_elapsed = std::chrono::duration<double>(
+            std::chrono::high_resolution_clock::now() - t_route0).count();
+        t_compile_dynamic_s_ += route_elapsed;
+
+        auto t_build0 = std::chrono::high_resolution_clock::now();
+        std::vector<std::vector<std::complex<double>>> source_gates;
+        source_gates.reserve(specs.size());
+        for (const auto& spec : specs) {
+            source_gates.push_back(gate_matrix_from_spec(spec));
+        }
+        load_compiled_route_program_from_ops(source_gates, compiled.ops);
+        t_build_program_s_ += std::chrono::duration<double>(
+            std::chrono::high_resolution_clock::now() - t_build0).count();
+        t_extract_program_s_ += std::chrono::duration<double>(
+            std::chrono::high_resolution_clock::now() - t0).count();
+
+        run_mpi_segmented_program(
+            comm_f,
+            rank,
+            rank_starts,
+            rank_ends,
+            absorb,
+            cutoff,
+            cutoff_mode,
+            max_bond,
+            renorm,
+            tag_seed);
+
+        py::dict out;
+        out["emitted_ops"] = static_cast<long long>(compiled.ops.size());
+        out["source_gates"] = static_cast<long long>(specs.size());
+        out["routing_swaps"] = compiled.routing_swaps;
+        out["lookahead_decisions"] = compiled.lookahead_decisions;
+        out["lookahead_right_moves"] = compiled.lookahead_right_moves;
+        out["physical_to_logical"] = int_vector_to_py_list(compiled.physical_to_logical);
+        out["logical_to_physical"] = int_vector_to_py_list(compiled.logical_to_physical);
+        out["has_layout"] = compiled.has_layout;
+        out["time_route_s"] = route_elapsed;
+        return out;
     }
 
     void apply_gates(
@@ -4498,13 +5024,26 @@ class PersistentMPSExecutor {
         const int my_start = starts[static_cast<std::size_t>(rank)];
         MPI_Comm comm = comm_from_fortran(comm_f);
 
-        auto site_rank = [&](int site) {
-            for (std::size_t r = 0; r < nranks; ++r) {
-                if (starts[r] <= site && site < ends[r]) {
-                    return static_cast<int>(r);
-                }
+        int n_sites_total = 0;
+        for (std::size_t r = 0; r < nranks; ++r) {
+            n_sites_total = std::max(n_sites_total, ends[r]);
+        }
+        std::vector<int> site_to_rank(static_cast<std::size_t>(n_sites_total), -1);
+        for (std::size_t r = 0; r < nranks; ++r) {
+            for (int site = starts[r]; site < ends[r]; ++site) {
+                site_to_rank[static_cast<std::size_t>(site)] = static_cast<int>(r);
             }
-            throw std::runtime_error("PersistentMPSExecutor program site out of range.");
+        }
+
+        auto site_rank = [&](int site) {
+            if (site < 0 || site >= n_sites_total) {
+                throw std::runtime_error("PersistentMPSExecutor program site out of range.");
+            }
+            const int r = site_to_rank[static_cast<std::size_t>(site)];
+            if (r < 0) {
+                throw std::runtime_error("PersistentMPSExecutor program site out of range.");
+            }
+            return r;
         };
 
         auto owner_for = [&](const PersistentGateInfo& gi) {
@@ -4530,16 +5069,22 @@ class PersistentMPSExecutor {
             if (owner >= 0) {
                 const std::size_t start_idx = idx;
                 ++idx;
+                auto t_plan0 = std::chrono::high_resolution_clock::now();
                 while (idx < program_infos_.size() && owner_for(program_infos_[idx]) == owner) {
                     ++idx;
                 }
+                t_segment_plan_s_ += std::chrono::duration<double>(
+                    std::chrono::high_resolution_clock::now() - t_plan0).count();
                 if (owner == rank) {
+                    auto t_localize0 = std::chrono::high_resolution_clock::now();
                     std::vector<PersistentGateInfo> saved;
                     saved.reserve(idx - start_idx);
                     for (std::size_t pos = start_idx; pos < idx; ++pos) {
                         saved.push_back(program_infos_[pos]);
                         program_infos_[pos] = localize(program_infos_[pos]);
                     }
+                    t_segment_localize_s_ += std::chrono::duration<double>(
+                        std::chrono::high_resolution_clock::now() - t_localize0).count();
                     run_program_slice(
                         start_idx,
                         idx,
@@ -4548,9 +5093,12 @@ class PersistentMPSExecutor {
                         cutoff_mode,
                         max_bond,
                         renorm);
+                    t_localize0 = std::chrono::high_resolution_clock::now();
                     for (std::size_t off = 0; off < saved.size(); ++off) {
                         program_infos_[start_idx + off] = saved[off];
                     }
+                    t_segment_localize_s_ += std::chrono::duration<double>(
+                        std::chrono::high_resolution_clock::now() - t_localize0).count();
                 }
                 continue;
             }
@@ -4565,7 +5113,21 @@ class PersistentMPSExecutor {
             const int left_rank = site_rank(lo);
             const int right_rank = site_rank(hi);
             const int tag_base = tag_seed + static_cast<int>((idx % 2048) * 4);
-            const auto& G = program_gates_[idx];
+            const std::size_t boundary_start = idx;
+            ++idx;
+            while (idx < program_infos_.size()) {
+                const auto& next = program_infos_[idx];
+                if (owner_for(next) >= 0 || next.j < 0 ||
+                    std::abs(next.i - next.j) != 1 ||
+                    std::min(next.i, next.j) != lo ||
+                    std::max(next.i, next.j) != hi) {
+                    break;
+                }
+                ++idx;
+            }
+            const std::size_t boundary_end = idx;
+            const long long boundary_len =
+                static_cast<long long>(boundary_end - boundary_start);
 
             if (rank == left_rank) {
                 const std::size_t local_site = static_cast<std::size_t>(lo - my_start);
@@ -4581,7 +5143,8 @@ class PersistentMPSExecutor {
                         tag_base + 2,
                         tag_base + 3);
                 }
-                ++boundary_left_calls_;
+                ++boundary_runs_;
+                boundary_left_calls_ += boundary_len;
                 max_tensor_size_ = std::max(max_tensor_size_, chain_[local_site].data.size());
             } else if (rank == right_rank) {
                 const std::size_t local_site = static_cast<std::size_t>(hi - my_start);
@@ -4592,27 +5155,29 @@ class PersistentMPSExecutor {
                 {
                     py::gil_scoped_release release;
                     MPSTensor left = recv_mps_tensor(comm, left_rank, tag_base, tag_base + 1);
-                    adjacent_gate_split_core(
-                        left,
-                        chain_[local_site],
-                        G.data(),
-                        absorb,
-                        cutoff,
-                        cutoff_mode,
-                        max_bond,
-                        renorm,
-                        nullptr
-                    );
+                    for (std::size_t pos = boundary_start; pos < boundary_end; ++pos) {
+                        adjacent_gate_split_core(
+                            left,
+                            chain_[local_site],
+                            program_gates_[pos].data(),
+                            absorb,
+                            cutoff,
+                            cutoff_mode,
+                            max_bond,
+                            renorm,
+                            nullptr
+                        );
+                    }
                     send_mps_tensor(comm, left_rank, tag_base + 2, tag_base + 3, left);
                     max_tensor_size_ = std::max(max_tensor_size_, left.data.size());
                 }
                 const double elapsed = std::chrono::duration<double>(
                     std::chrono::high_resolution_clock::now() - t0).count();
                 t_boundary_right_s_ += elapsed;
-                ++boundary_right_calls_;
+                ++boundary_runs_;
+                boundary_right_calls_ += boundary_len;
                 max_tensor_size_ = std::max(max_tensor_size_, chain_[local_site].data.size());
             }
-            ++idx;
         }
     }
 
@@ -5028,6 +5593,7 @@ class PersistentMPSExecutor {
         d["swap_gates"] = swap_gates_;
         d["long_range_gates"] = long_range_gates_;
         d["batch_runs"] = batch_runs_;
+        d["boundary_runs"] = boundary_runs_;
         d["boundary_left_calls"] = boundary_left_calls_;
         d["boundary_right_calls"] = boundary_right_calls_;
         d["program_gates"] = static_cast<long long>(program_gates_.size());
@@ -5036,6 +5602,12 @@ class PersistentMPSExecutor {
         d["time_gate_s"] = t_gate_s_;
         d["time_boundary_right_s"] = t_boundary_right_s_;
         d["time_extract_program_s"] = t_extract_program_s_;
+        d["time_segment_plan_s"] = t_segment_plan_s_;
+        d["time_segment_localize_s"] = t_segment_localize_s_;
+        d["time_gate_specs_s"] = t_gate_specs_s_;
+        d["time_packed_ops_s"] = t_packed_ops_s_;
+        d["time_build_program_s"] = t_build_program_s_;
+        d["time_compile_dynamic_s"] = t_compile_dynamic_s_;
         d["last_program_s"] = last_program_s_;
         d["max_tensor_size"] = static_cast<long long>(max_tensor_size_);
         d["num_sites"] = static_cast<long long>(chain_.size());
@@ -5054,6 +5626,7 @@ class PersistentMPSExecutor {
     long long swap_gates_ = 0;
     long long long_range_gates_ = 0;
     long long batch_runs_ = 0;
+    long long boundary_runs_ = 0;
     long long boundary_left_calls_ = 0;
     long long boundary_right_calls_ = 0;
     long long last_program_gates_ = 0;
@@ -5062,6 +5635,12 @@ class PersistentMPSExecutor {
     double t_gate_s_ = 0.0;
     double t_boundary_right_s_ = 0.0;
     double t_extract_program_s_ = 0.0;
+    double t_segment_plan_s_ = 0.0;
+    double t_segment_localize_s_ = 0.0;
+    double t_gate_specs_s_ = 0.0;
+    double t_packed_ops_s_ = 0.0;
+    double t_build_program_s_ = 0.0;
+    double t_compile_dynamic_s_ = 0.0;
     double last_program_s_ = 0.0;
 };
 
@@ -7484,6 +8063,38 @@ PYBIND11_MODULE(_tensor_cxx, m) {
             py::arg("tag_seed")
         )
         .def(
+            "run_compiled_route_gates_program",
+            &PersistentMPSExecutor::run_compiled_route_gates_program,
+            py::arg("gate_specs"),
+            py::arg("packed_compiled"),
+            py::arg("comm_f"),
+            py::arg("rank"),
+            py::arg("rank_starts"),
+            py::arg("rank_ends"),
+            py::arg("absorb"),
+            py::arg("cutoff"),
+            py::arg("cutoff_mode"),
+            py::arg("max_bond"),
+            py::arg("renorm"),
+            py::arg("tag_seed")
+        )
+        .def(
+            "run_qft_dynamic_program",
+            &PersistentMPSExecutor::run_qft_dynamic_program,
+            py::arg("n_sites"),
+            py::arg("comm_f"),
+            py::arg("rank"),
+            py::arg("rank_starts"),
+            py::arg("rank_ends"),
+            py::arg("lookahead"),
+            py::arg("absorb"),
+            py::arg("cutoff"),
+            py::arg("cutoff_mode"),
+            py::arg("max_bond"),
+            py::arg("renorm"),
+            py::arg("tag_seed")
+        )
+        .def(
             "apply_gates",
             &PersistentMPSExecutor::apply_gates,
             py::arg("gate_matrices"),
@@ -7551,6 +8162,13 @@ PYBIND11_MODULE(_tensor_cxx, m) {
         .def(
             "compile_dynamic",
             &PersistentRoutingState::compile_dynamic,
+            py::arg("gates"),
+            py::arg("rank_by_site"),
+            py::arg("lookahead")
+        )
+        .def(
+            "compile_dynamic_packed",
+            &PersistentRoutingState::compile_dynamic_packed,
             py::arg("gates"),
             py::arg("rank_by_site"),
             py::arg("lookahead")
